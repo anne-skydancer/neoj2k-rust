@@ -1106,6 +1106,71 @@ mod retention_tests {
         assert!(decoder.retained_work_bytes() <= 1024);
     }
 
+    #[cfg(feature = "encode")]
+    #[test]
+    fn rgb_selection_transitions_drop_inactive_inline_plane_owners() {
+        use crate::{EncodeParams, Encoder, I32Plane, ImageSamples, ImageView};
+        let rgb = std::fs::read(neo_j2k_testkit::files::corpus_dir().join("large_1024_rgb_97.j2k")).unwrap();
+        let pixels = [37_u8; 16 * 16];
+        let view = ImageView {
+            width: 16,
+            height: 16,
+            flip_vertical: false,
+            samples: ImageSamples::Interleaved {
+                samples: &pixels,
+                components: 1,
+                row_stride: 16,
+            },
+        };
+        let encode = EncodeParams {
+            reversible: true,
+            mct: false,
+            ..EncodeParams::default()
+        };
+        let gray = Encoder::new().encode(&view, &encode).unwrap().to_vec();
+        let mut decoder = Decoder::new(DecoderConfig::default());
+        decoder.set_retained_bytes(u64::MAX);
+        assert_eq!(
+            decoder.decode(&rgb, DecodeParams::default()).unwrap().components.len(),
+            3
+        );
+        let image = decoder.decode(&gray, DecodeParams::default()).unwrap();
+        assert_eq!(image.components[0].samples(), [37; 16 * 16]);
+        assert_eq!(decoder.work.inactive_plane_capacity_bytes(), 0);
+
+        // Force a post-take Tier-1 rejection, leaving owned planes in `taken`.
+        let mut bad = rgb.clone();
+        let mut sot = 2;
+        while bad[sot..sot + 2] != [0xff, 0x90] {
+            sot += 2 + usize::from(u16::from_be_bytes(bad[sot + 2..sot + 4].try_into().unwrap()));
+        }
+        bad.splice(sot..sot, [0xff, 0x5e, 0, 5, 1, 0, 31]);
+        assert!(decoder.decode(&bad, DecodeParams::default()).is_err());
+        assert_eq!(
+            decoder.decode(&gray, DecodeParams::default()).unwrap().components[0].samples(),
+            [37; 16 * 16]
+        );
+        assert_eq!(decoder.work.inactive_plane_capacity_bytes(), 0);
+        decoder.set_retained_bytes(1 << 20);
+        let mut output = [0_i32; 16 * 16];
+        let mut planes = [I32Plane {
+            component: 0,
+            samples: &mut output,
+        }];
+        let params = DecodeParams {
+            components: Some(&[0]),
+            ..DecodeParams::default()
+        };
+        decoder.decode_into_i32(&gray, params, &mut planes).unwrap();
+        assert_eq!(output, [37; 16 * 16]);
+        assert!(decoder.retained_work_bytes() <= 1 << 20);
+        assert_eq!(decoder.work.inactive_plane_capacity_bytes(), 0);
+        decoder.set_retained_bytes(0);
+        decoder.decode(&gray, DecodeParams::default()).unwrap();
+        assert_eq!(decoder.retained_work_bytes(), 0);
+        assert_eq!(decoder.work.inactive_plane_capacity_bytes(), 0);
+    }
+
     #[test]
     fn failed_requests_trim_previous_storage_and_allow_retries() {
         let data = fixture();

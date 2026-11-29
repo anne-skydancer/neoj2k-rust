@@ -179,14 +179,14 @@ impl TileComp {
 /// ranges into the matching pool.
 /// A small inline-first store for one pool array: elements up to `N` live in the struct
 /// itself (no heap allocation), larger arrays spill to one heap `Vec`. Safe because every
-/// pool element type is `Clone + Default`. Only the heap part counts as retained capacity.
-pub(crate) struct PoolVec<T: Clone + Default, const N: usize> {
+/// pool element type is `Default`. Only the heap part counts as retained capacity.
+pub(crate) struct PoolVec<T: Default, const N: usize> {
     inline: [T; N],
     len: usize,
     heap: Vec<T>,
 }
 
-impl<T: Clone + Default, const N: usize> Default for PoolVec<T, N> {
+impl<T: Default, const N: usize> Default for PoolVec<T, N> {
     fn default() -> Self {
         Self {
             inline: [(); N].map(|_| T::default()),
@@ -196,31 +196,53 @@ impl<T: Clone + Default, const N: usize> Default for PoolVec<T, N> {
     }
 }
 
-impl<T: Clone + Default + core::fmt::Debug, const N: usize> core::fmt::Debug for PoolVec<T, N> {
+impl<T: Default + core::fmt::Debug, const N: usize> core::fmt::Debug for PoolVec<T, N> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Debug::fmt(self.as_slice(), f)
     }
 }
 
-impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
+impl<T: Default, const N: usize> PoolVec<T, N> {
     /// Build a store from existing elements: inline when they fit, heap otherwise.
-    pub(crate) fn from_vec(mut items: Vec<T>) -> Self {
+    pub(crate) fn from_vec(items: Vec<T>) -> Self {
         let len = items.len();
         let mut out = Self::default();
-        if len > N {
+        if len > N || out.heap_mode() {
             out.heap = items;
         } else {
-            out.inline[..len].clone_from_slice(&items);
-            items.clear();
+            for (slot, value) in out.inline.iter_mut().zip(items) {
+                *slot = value;
+            }
         }
         out.len = len;
         out
     }
 
     pub(crate) fn clear(&mut self) {
+        if self.heap_mode() {
+            self.heap.clear();
+        } else {
+            self.drop_inline(self.len, 0);
+        }
         self.len = 0;
-        // Keep the heap capacity: a spilled pool stays in heap mode across decodes.
-        self.heap.clear();
+    }
+
+    // Inactive owning slots must be empty. Non-owning metadata can simply be
+    // overwritten on the next grow, without new default writes on every clear.
+    fn drop_inline(&mut self, old_len: usize, new_len: usize) {
+        if core::mem::needs_drop::<T>() {
+            for slot in &mut self.inline[new_len..old_len] {
+                *slot = T::default();
+            }
+        }
+    }
+
+    // Every caller reserves the complete destination before moving an owner.
+    fn move_inline_to(&mut self, mut heap: Vec<T>) {
+        for slot in &mut self.inline[..self.len] {
+            heap.push(core::mem::take(slot));
+        }
+        self.heap = heap;
     }
 
     /// Whether the store has spilled to the heap (and keeps its capacity across clears).
@@ -242,17 +264,18 @@ impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
 
     pub(crate) fn push(&mut self, value: T) {
         let len = self.len;
+        let next = len.checked_add(1).expect("PoolVec capacity overflow");
         if !self.heap_mode() && len == N {
-            let mut heap = Vec::new();
-            heap.extend_from_slice(&self.inline[..len]);
-            self.heap = heap;
+            // Like Vec::push this fallback is infallible; production callers use
+            // try_reserve first. Allocation completes before any inline move.
+            self.move_inline_to(Vec::with_capacity(next));
         }
         if self.heap_mode() {
             self.heap.push(value);
         } else {
             self.inline[len] = value;
         }
-        self.len = len + 1;
+        self.len = next;
     }
 
     pub(crate) fn extend(&mut self, iter: impl IntoIterator<Item = T>) {
@@ -263,10 +286,12 @@ impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
 
     pub(crate) fn truncate(&mut self, count: usize) {
         if count < self.len {
-            self.len = count;
             if self.heap_mode() {
                 self.heap.truncate(count);
+            } else {
+                self.drop_inline(self.len, count);
             }
+            self.len = count;
         }
     }
 
@@ -289,42 +314,53 @@ impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
         self.heap.capacity() as u64 * size_of::<T>() as u64
     }
 
+    #[cfg(test)]
+    pub(crate) fn inactive_inline(&self) -> &[T] {
+        let start = if self.heap_mode() { 0 } else { self.len };
+        &self.inline[start..]
+    }
+
     /// Drop the heap buffer, returning the bytes freed.
     pub(crate) fn release(&mut self) -> u64 {
         let bytes = self.capacity_bytes();
+        self.clear();
         self.heap = Vec::new();
-        self.len = 0;
         bytes
     }
 
-    /// Make room for `additional` more elements.
+    /// Make room for `additional` more elements, preserving all owners on refusal.
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        if !self.heap_mode() && self.len + additional <= N {
+        let required = self.len.checked_add(additional).ok_or_else(reserve_overflow)?;
+        if self.heap_mode() {
+            return self.heap.try_reserve(additional);
+        }
+        if required <= N {
             return Ok(());
         }
-        if !self.heap_mode() {
-            let mut heap = Vec::new();
-            heap.try_reserve(self.len + additional)?;
-            heap.extend_from_slice(&self.inline[..self.len]);
-            self.heap = heap;
-        }
-        self.heap.try_reserve(additional)
+        let mut heap = Vec::new();
+        heap.try_reserve(required)?;
+        self.move_inline_to(heap);
+        Ok(())
     }
 
     pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        if !self.heap_mode() && self.len + additional <= N {
+        let required = self.len.checked_add(additional).ok_or_else(reserve_overflow)?;
+        if self.heap_mode() {
+            return self.heap.try_reserve_exact(additional);
+        }
+        if required <= N {
             return Ok(());
         }
-        if !self.heap_mode() {
-            let mut heap = Vec::new();
-            heap.try_reserve_exact(self.len + additional)?;
-            heap.extend_from_slice(&self.inline[..self.len]);
-            self.heap = heap;
-        }
-        self.heap.try_reserve_exact(additional)
+        let mut heap = Vec::new();
+        heap.try_reserve_exact(required)?;
+        self.move_inline_to(heap);
+        Ok(())
     }
 
-    pub(crate) fn resize(&mut self, count: usize, value: T) {
+    pub(crate) fn resize(&mut self, count: usize, value: T)
+    where
+        T: Clone,
+    {
         self.resize_with(count, || value.clone());
     }
 
@@ -334,14 +370,14 @@ impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
                 for slot in &mut self.inline[self.len..count] {
                     *slot = f();
                 }
+            } else if count < self.len {
+                self.drop_inline(self.len, count);
             }
             self.len = count;
             return;
         }
         if !self.heap_mode() {
-            let mut heap = Vec::with_capacity(count.max(self.len));
-            heap.extend_from_slice(&self.inline[..self.len]);
-            self.heap = heap;
+            self.move_inline_to(Vec::with_capacity(count.max(self.len)));
         }
         self.heap.resize_with(count, &mut f);
         self.len = count;
@@ -350,15 +386,20 @@ impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
 
 impl<T: Clone + Default, const N: usize> Clone for PoolVec<T, N> {
     fn clone(&self) -> Self {
-        Self {
-            inline: self.inline.clone(),
-            len: self.len,
-            heap: self.heap.clone(),
+        let mut out = Self::default();
+        if self.heap_mode() {
+            out.heap = self.heap.clone();
+        } else {
+            for (slot, value) in out.inline[..self.len].iter_mut().zip(&self.inline[..self.len]) {
+                *slot = value.clone();
+            }
         }
+        out.len = self.len;
+        out
     }
 }
 
-impl<'a, T: Clone + Default, const N: usize> IntoIterator for &'a PoolVec<T, N> {
+impl<'a, T: Default, const N: usize> IntoIterator for &'a PoolVec<T, N> {
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
@@ -366,7 +407,7 @@ impl<'a, T: Clone + Default, const N: usize> IntoIterator for &'a PoolVec<T, N> 
     }
 }
 
-impl<'a, T: Clone + Default, const N: usize> IntoIterator for &'a mut PoolVec<T, N> {
+impl<'a, T: Default, const N: usize> IntoIterator for &'a mut PoolVec<T, N> {
     type Item = &'a mut T;
     type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
@@ -374,14 +415,14 @@ impl<'a, T: Clone + Default, const N: usize> IntoIterator for &'a mut PoolVec<T,
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::Deref for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::Deref for PoolVec<T, N> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::DerefMut for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::DerefMut for PoolVec<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if self.heap_mode() {
             &mut self.heap
@@ -391,61 +432,70 @@ impl<T: Clone + Default, const N: usize> core::ops::DerefMut for PoolVec<T, N> {
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::Index<usize> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::Index<usize> for PoolVec<T, N> {
     type Output = T;
     fn index(&self, index: usize) -> &T {
         &self.as_slice()[index]
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::IndexMut<usize> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::IndexMut<usize> for PoolVec<T, N> {
     fn index_mut(&mut self, index: usize) -> &mut T {
         &mut self.deref_mut()[index]
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::Index<core::ops::RangeFull> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeFull> for PoolVec<T, N> {
     type Output = [T];
     fn index(&self, _: core::ops::RangeFull) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::Index<core::ops::RangeFrom<usize>> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeFrom<usize>> for PoolVec<T, N> {
     type Output = [T];
     fn index(&self, range: core::ops::RangeFrom<usize>) -> &[T] {
         &self.as_slice()[range]
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::Index<core::ops::RangeTo<usize>> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeTo<usize>> for PoolVec<T, N> {
     type Output = [T];
     fn index(&self, range: core::ops::RangeTo<usize>) -> &[T] {
         &self.as_slice()[range]
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::Index<Range<usize>> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::Index<Range<usize>> for PoolVec<T, N> {
     type Output = [T];
     fn index(&self, range: Range<usize>) -> &[T] {
         &self.as_slice()[range]
     }
 }
 
-impl<T: Clone + Default, const N: usize> core::ops::IndexMut<Range<usize>> for PoolVec<T, N> {
+impl<T: Default, const N: usize> core::ops::IndexMut<Range<usize>> for PoolVec<T, N> {
     fn index_mut(&mut self, range: Range<usize>) -> &mut [T] {
         &mut self.deref_mut()[range]
     }
 }
 
+fn reserve_overflow() -> TryReserveError {
+    Vec::<u8>::new()
+        .try_reserve(usize::MAX)
+        .expect_err("usize::MAX exceeds Vec byte capacity")
+}
+
+// Keep four initial segment/chunk slots for every inline code-block.
+const INLINE_CODE_BLOCKS: usize = 48;
+
 pub(crate) type CompPool = PoolVec<TileComp, 4>;
 pub(crate) type ResPool = PoolVec<Resolution, 24>;
 pub(crate) type BandPool = PoolVec<Band, 48>;
 pub(crate) type PrecinctPool = PoolVec<Precinct, 48>;
-pub(crate) type CblkPool = PoolVec<CodeBlock, 48>;
+pub(crate) type CblkPool = PoolVec<CodeBlock, INLINE_CODE_BLOCKS>;
 pub(crate) type NodePool = PoolVec<TagNode, 96>;
-pub(crate) type SegPool = PoolVec<Segment, 96>;
-pub(crate) type ChunkPool = PoolVec<Range<usize>, 96>;
+pub(crate) type SegPool = PoolVec<Segment, { 4 * INLINE_CODE_BLOCKS }>;
+pub(crate) type ChunkPool = PoolVec<Range<usize>, { 4 * INLINE_CODE_BLOCKS }>;
 pub(crate) type SamplePool = PoolVec<i32, 64>;
 /// One decoded image component's plane: inline up to 16x16 so small decodes never allocate.
 pub(crate) type PlanePool = PoolVec<i32, 256>;
@@ -867,4 +917,121 @@ fn unsupported(message: &'static str) -> Error {
 
 fn no_memory() -> Error {
     Error::static_message(ErrorKind::NoMemory, "Not enough memory to decode\n")
+}
+
+#[cfg(test)]
+mod pool_vec_tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Debug, Default)]
+    struct Counts {
+        drops: Cell<usize>,
+        clones: Cell<usize>,
+    }
+    #[derive(Debug, Default)]
+    struct Owned {
+        bytes: Vec<u8>,
+        counts: Option<Rc<Counts>>,
+    }
+    impl Owned {
+        fn new(value: u8, counts: &Rc<Counts>) -> Self {
+            Self {
+                bytes: vec![value; 17],
+                counts: Some(Rc::clone(counts)),
+            }
+        }
+    }
+    impl Clone for Owned {
+        fn clone(&self) -> Self {
+            if let Some(counts) = &self.counts {
+                counts.clones.set(counts.clones.get() + 1);
+            }
+            Self {
+                bytes: self.bytes.clone(),
+                counts: self.counts.clone(),
+            }
+        }
+    }
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if let Some(counts) = &self.counts {
+                counts.drops.set(counts.drops.get() + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn owning_elements_move_and_drop_across_all_storage_transitions() {
+        let counts = Rc::new(Counts::default());
+        let a = Owned::new(1, &counts);
+        let b = Owned::new(2, &counts);
+        let pointers = [a.bytes.as_ptr(), b.bytes.as_ptr()];
+        let mut inline = PoolVec::<Owned, 2>::from_vec(vec![a, b]);
+        assert_eq!(counts.clones.get(), 0);
+        assert_eq!([inline[0].bytes.as_ptr(), inline[1].bytes.as_ptr()], pointers);
+        inline.try_reserve(0).unwrap();
+        inline.try_reserve_exact(0).unwrap();
+        assert!(inline.try_reserve(usize::MAX).is_err());
+        assert!(inline.try_reserve_exact(usize::MAX).is_err());
+        assert_eq!(inline.len(), 2);
+        assert_eq!([inline[0].bytes.as_ptr(), inline[1].bytes.as_ptr()], pointers);
+        assert_eq!(counts.drops.get(), 0);
+        inline.try_reserve_exact(1).unwrap();
+        assert!(inline.heap_mode());
+        assert_eq!([inline[0].bytes.as_ptr(), inline[1].bytes.as_ptr()], pointers);
+        assert!(inline.inactive_inline().iter().all(|item| item.counts.is_none()));
+        assert_eq!(counts.clones.get(), 0);
+        inline.push(Owned::new(3, &counts));
+        inline.truncate(1);
+        assert_eq!(counts.drops.get(), 2);
+        let clone = inline.clone();
+        assert_eq!(counts.clones.get(), 1);
+        drop(clone);
+        assert_eq!(counts.drops.get(), 3);
+        let heap_bytes = inline.capacity_bytes();
+        assert!(heap_bytes > 0);
+        assert_eq!(inline.release(), heap_bytes);
+        assert_eq!(counts.drops.get(), 4);
+        assert_eq!(inline.len(), 0);
+        assert_eq!(inline.capacity_bytes(), 0);
+
+        let counts = Rc::new(Counts::default());
+        let mut items = PoolVec::<Owned, 3>::from_vec(vec![Owned::new(4, &counts), Owned::new(5, &counts)]);
+        items.resize_with(1, Owned::default);
+        assert_eq!(counts.drops.get(), 1);
+        assert!(items.inactive_inline().iter().all(|item| item.counts.is_none()));
+        let clone = items.clone();
+        assert_eq!(counts.clones.get(), 1, "only the active owner is cloned");
+        drop(clone);
+        items.clear();
+        assert_eq!(counts.drops.get(), 3);
+        assert!(items.inline.iter().all(|item| item.counts.is_none()));
+        items.push(Owned::new(6, &counts));
+        assert_eq!(items.release(), 0);
+        assert_eq!(counts.drops.get(), 4);
+
+        let counts = Rc::new(Counts::default());
+        let mut items = PoolVec::<Owned, 1>::from_vec(vec![Owned::new(7, &counts), Owned::new(8, &counts)]);
+        assert!(items.heap_mode());
+        assert_eq!(counts.clones.get(), 0);
+        items.clear();
+        assert_eq!(counts.drops.get(), 2);
+        assert!(
+            items.capacity_bytes() > 0,
+            "clear retains only the empty backing allocation"
+        );
+        items.release();
+        assert!(items.inline.iter().all(|item| item.counts.is_none()));
+
+        let counts = Rc::new(Counts::default());
+        let mut items = PoolVec::<Owned, 1>::from_vec(vec![Owned::new(9, &counts)]);
+        let pointer = items[0].bytes.as_ptr();
+        items.resize_with(3, || Owned::new(10, &counts));
+        assert_eq!(items[0].bytes.as_ptr(), pointer);
+        assert_eq!(counts.clones.get(), 0);
+        assert!(items.inline.iter().all(|item| item.counts.is_none()));
+        items.release();
+        assert_eq!(counts.drops.get(), 3);
+    }
 }

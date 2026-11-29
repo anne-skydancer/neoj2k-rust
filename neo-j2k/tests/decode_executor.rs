@@ -211,3 +211,55 @@ fn parallel_tier1_uses_serial_diagnostics_for_a_refused_code_block() {
     assert_eq!(scheduled.diagnostics(), serial.diagnostics());
     assert_eq!(host.pool.batches(), 1);
 }
+
+#[cfg(feature = "encode")]
+#[test]
+fn five_components_use_two_jobs_without_losing_sample_partitions() {
+    use neo_j2k::{EncodeParams, Encoder, ImageSamples, ImageView};
+    const SIDE: usize = 512;
+    let pixels: Vec<u8> = (0..SIDE * SIDE * 5)
+        .map(|i| u8::try_from((i * 13 + i / (SIDE * 5) * 7) & 255).unwrap())
+        .collect();
+    let view = ImageView {
+        width: u32::try_from(SIDE).unwrap(),
+        height: u32::try_from(SIDE).unwrap(),
+        flip_vertical: false,
+        samples: ImageSamples::Interleaved {
+            samples: &pixels,
+            components: 5,
+            row_stride: SIDE * 5,
+        },
+    };
+    let mut encode = EncodeParams::default();
+    encode.reversible = true;
+    encode.mct = false;
+    let data = Encoder::new().encode(&view, &encode).unwrap().to_vec();
+    let mut serial = Decoder::new(DecoderConfig::default());
+    let mut scheduled = Decoder::new(DecoderConfig::default());
+    let host = Host::new(2);
+    for _ in 0..2 {
+        let expected = serial.decode(&data, DecodeParams::default()).unwrap();
+        assert_eq!(expected.components.len(), 5);
+        let actual = scheduled
+            .decode(
+                &data,
+                DecodeParams {
+                    executor: Some(&host),
+                    ..DecodeParams::default()
+                },
+            )
+            .unwrap();
+        assert_image_eq(&actual, &expected);
+        for (channel, component) in actual.components.iter().enumerate() {
+            assert!(
+                component
+                    .samples()
+                    .iter()
+                    .zip(pixels.iter().skip(channel).step_by(5))
+                    .all(|(&a, &b)| a == i32::from(b))
+            );
+        }
+    }
+    assert!(host.pool.batches() > 0);
+    assert!(host.background.load(Relaxed) > 0);
+}

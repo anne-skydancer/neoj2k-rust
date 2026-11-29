@@ -274,6 +274,21 @@ impl Workspace {
         &self.slot
     }
 
+    #[cfg(test)]
+    pub(crate) fn inactive_plane_capacity_bytes(&self) -> u64 {
+        self.image
+            .inactive_inline()
+            .iter()
+            .map(|component| component.samples.capacity_bytes())
+            .sum::<u64>()
+            + self
+                .taken
+                .inactive_inline()
+                .iter()
+                .map(|plane| plane.as_ref().map_or(0, |plane| plane.capacity_bytes()))
+                .sum::<u64>()
+    }
+
     pub(crate) fn image_mut(&mut self) -> &mut crate::tile::PoolVec<DecodedComponent, 4> {
         &mut self.image
     }
@@ -538,7 +553,7 @@ impl Components<'_, '_> {
         let (comps, remaining) = core::mem::take(&mut self.comps).split_at_mut(end);
         self.comps = remaining;
         // The components' sample ranges are contiguous, so the split is the first `end` lengths.
-        let split = self.comps[..end]
+        let split = comps
             .iter()
             .map(|comp| comp.samples.end - comp.samples.start)
             .sum::<usize>();
