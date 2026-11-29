@@ -20,8 +20,9 @@ use crate::header::{
 use crate::mem::{CType, HeaderLedger, WorkBudget, capacity_bytes};
 use crate::t1;
 use crate::t2::{self, PacketInput};
-use crate::tile::{Resolution, Tile, TileComp, resize};
+use crate::tile::{Resolution, Tile, TileComp, TilePool, append_samples, idx, resize};
 use crate::{ComponentInfo, Error, ErrorKind, Limits, dwt, mct};
+use core::ops::Range;
 use walk::{Pages, Walk, data_error, need_data};
 
 use std::fmt;
@@ -179,6 +180,9 @@ pub(crate) struct Workspace {
     packed: Vec<u8>,
     combined: Vec<u8>,
     image: Vec<DecodedComponent>,
+    /// Storage taken out of `image` while a whole-image tile is reconstructed directly into
+    /// the image planes; moved back afterwards. Retained so warmed decodes allocate nothing.
+    taken: Vec<Option<Vec<i32>>>,
     pub(crate) selection: Vec<u32>,
     slot: Vec<Option<usize>>,
     written: Vec<bool>,
@@ -198,6 +202,7 @@ impl Workspace {
         } else {
             image_capacity_bytes(&self.image)
         };
+        let taken_bytes = taken_capacity_bytes(&self.taken);
         let worker_bytes = capacity_bytes(&self.workers)
             + self
                 .workers
@@ -213,6 +218,7 @@ impl Workspace {
             + self.tier2.retained_bytes()
             + capacity_bytes(&self.packed)
             + capacity_bytes(&self.combined)
+            + taken_bytes
             + capacity_bytes(&self.selection)
             + capacity_bytes(&self.slot)
             + capacity_bytes(&self.written);
@@ -226,9 +232,9 @@ impl Workspace {
                 self.image = Vec::new();
                 bytes -= image_bytes;
             }
-            for component in &mut self.tile.comps {
-                release_vec(&mut component.samples, &mut bytes);
-            }
+            release_vec(&mut self.tile.pool.samples, &mut bytes);
+            bytes -= taken_bytes;
+            self.taken = Vec::new();
         }
         if bytes > limit {
             bytes -= self.serial.wavelet.retained_bytes();
@@ -251,6 +257,7 @@ impl Workspace {
             self.selection = Vec::new();
             self.slot = Vec::new();
             self.written = Vec::new();
+            self.taken = Vec::new();
             bytes = 0;
         }
         self.retained_work_bytes = bytes;
@@ -374,6 +381,7 @@ impl Workspace {
                 budget: &mut self.budget,
                 slot: &self.slot,
                 image: &mut self.image,
+                taken: &mut self.taken,
                 written: &mut self.written,
             };
             let result = target.decode(work, &mut walk, ppm.as_mut(), output.as_deref_mut(), diagnostics);
@@ -476,26 +484,25 @@ fn image_capacity_bytes(image: &Vec<DecodedComponent>) -> u64 {
             .sum::<u64>()
 }
 
+fn taken_capacity_bytes(taken: &Vec<Option<Vec<i32>>>) -> u64 {
+    capacity_bytes(taken)
+        + taken
+            .iter()
+            .map(|plane| plane.as_ref().map_or(0, capacity_bytes))
+            .sum::<u64>()
+}
+
 fn tile_capacity_bytes(tile: &Tile) -> u64 {
-    let mut bytes = capacity_bytes(&tile.comps);
-    for component in &tile.comps {
-        bytes += capacity_bytes(&component.samples) + capacity_bytes(&component.res);
-        for resolution in &component.res {
-            bytes += capacity_bytes(&resolution.bands);
-            for band in &resolution.bands {
-                bytes += capacity_bytes(&band.precincts);
-                for precinct in &band.precincts {
-                    bytes += capacity_bytes(&precinct.cblks)
-                        + precinct.incl.retained_bytes()
-                        + precinct.imsb.retained_bytes();
-                    for block in &precinct.cblks {
-                        bytes += capacity_bytes(&block.segs) + capacity_bytes(&block.chunks);
-                    }
-                }
-            }
-        }
-    }
-    bytes
+    let pool = &tile.pool;
+    capacity_bytes(&pool.comps)
+        + capacity_bytes(&pool.res)
+        + capacity_bytes(&pool.bands)
+        + capacity_bytes(&pool.precincts)
+        + capacity_bytes(&pool.cblks)
+        + capacity_bytes(&pool.nodes)
+        + capacity_bytes(&pool.segs)
+        + capacity_bytes(&pool.chunks)
+        + capacity_bytes(&pool.samples)
 }
 
 #[derive(Debug, Default)]
@@ -506,10 +513,14 @@ struct WorkerScratch {
 }
 
 struct Components<'a, 'samples> {
-    parts: &'a mut [TileComp],
+    comps: &'a mut [TileComp],
+    blocks: blocks::Blocks<'a>,
+    samples: &'a mut [i32],
     resolutions: &'a [u32],
     slots: &'a [Option<usize>],
     direct: Option<&'a mut [Option<&'samples mut [i32]>]>,
+    /// Whether the `direct` planes (or the pool planes) are decoder-owned and zeroed.
+    direct_owned: bool,
 }
 
 impl Components<'_, '_> {
@@ -521,8 +532,15 @@ impl Components<'_, '_> {
             .filter(|(_, slot)| slot.is_some())
             .nth(selected - 1)
             .map_or(self.slots.len(), |(index, _)| index + 1);
-        let (parts, remaining) = core::mem::take(&mut self.parts).split_at_mut(end);
-        self.parts = remaining;
+        let (comps, remaining) = core::mem::take(&mut self.comps).split_at_mut(end);
+        self.comps = remaining;
+        // The components' sample ranges are contiguous, so the split is the first `end` lengths.
+        let split = self.comps[..end]
+            .iter()
+            .map(|comp| comp.samples.end - comp.samples.start)
+            .sum::<usize>();
+        let (samples, remaining) = core::mem::take(&mut self.samples).split_at_mut(split);
+        self.samples = remaining;
         let (resolutions, remaining) = self.resolutions.split_at(end);
         self.resolutions = remaining;
         let (slots, remaining) = self.slots.split_at(end);
@@ -533,10 +551,13 @@ impl Components<'_, '_> {
             planes
         });
         Self {
-            parts,
+            comps,
+            blocks: self.blocks,
+            samples,
             resolutions,
             slots,
             direct,
+            direct_owned: self.direct_owned,
         }
     }
 
@@ -546,17 +567,23 @@ impl Components<'_, '_> {
         scratch: &mut ComponentScratch,
         diagnostics: &mut Diagnostics,
     ) -> Result<(), Error> {
+        let mut rest = core::mem::take(&mut self.samples);
         for (index, ((component, &resolution), slot)) in
-            self.parts.iter_mut().zip(self.resolutions).zip(self.slots).enumerate()
+            self.comps.iter().zip(self.resolutions).zip(self.slots).enumerate()
         {
+            let len = component.samples.end - component.samples.start;
+            let (head, tail) = rest.split_at_mut(len);
+            rest = tail;
             if slot.is_some() {
-                let samples = self
+                let destination = self
                     .direct
                     .as_deref_mut()
-                    .and_then(|planes| planes[index].as_deref_mut());
+                    .and_then(|planes| planes[index].as_deref_mut())
+                    .unwrap_or(head);
+                let owned = self.direct_owned;
                 let mut plane = timed!(
                     crate::stage::Stage::PlanePrep,
-                    Reconstruction::prepare(component, samples)
+                    Reconstruction::prepare(component.clone(), self.blocks, destination, owned)
                 )?;
                 inverse_component(&mut plane, resolution, data, scratch, diagnostics)?;
             }
@@ -594,10 +621,13 @@ impl Components<'_, '_> {
             return None;
         }
         let mut components = Components {
-            parts: self.parts,
+            comps: self.comps,
+            blocks: self.blocks,
+            samples: self.samples,
             resolutions: self.resolutions,
             slots: self.slots,
             direct: self.direct.as_deref_mut(),
+            direct_owned: self.direct_owned,
         };
         let tasks = workers[..count].iter_mut().map(|worker| {
             worker.diagnostics.configure_like(diagnostics);
@@ -644,6 +674,7 @@ impl Components<'_, '_> {
             serial.wavelet.release_parallel_scratch();
             return None;
         }
+        let mut rest = core::mem::take(&mut self.samples);
         let direct = self
             .direct
             .as_deref_mut()
@@ -652,10 +683,14 @@ impl Components<'_, '_> {
             .map(Option::as_deref_mut)
             .chain(core::iter::repeat_with(|| None));
         for (((component, &resolution), slot), samples) in
-            self.parts.iter_mut().zip(self.resolutions).zip(self.slots).zip(direct)
+            self.comps.iter().zip(self.resolutions).zip(self.slots).zip(direct)
         {
+            let len = component.samples.end - component.samples.start;
+            let (head, tail) = rest.split_at_mut(len);
+            rest = tail;
             if slot.is_some() {
-                match Reconstruction::prepare(component, samples) {
+                let destination = samples.unwrap_or(head);
+                match Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned) {
                     Ok(plane) => planes.push((plane, resolution)),
                     Err(error) if error.kind() == ErrorKind::NoMemory => {
                         *workers = Vec::new();
@@ -709,18 +744,23 @@ impl Components<'_, '_> {
         data: &[u8],
         diagnostics: &mut Diagnostics,
     ) -> Result<(), Error> {
+        let mut rest = core::mem::take(&mut self.samples);
         for (index, ((component, &resolution), slot)) in
-            self.parts.iter_mut().zip(self.resolutions).zip(self.slots).enumerate()
+            self.comps.iter().zip(self.resolutions).zip(self.slots).enumerate()
         {
+            let len = component.samples.end - component.samples.start;
+            let (head, tail) = rest.split_at_mut(len);
+            rest = tail;
             if slot.is_none() {
                 continue;
             }
-            let rect = component.selected_resolution();
-            let samples = self
+            let rect = component.selected_resolution(self.blocks.res);
+            let destination = self
                 .direct
                 .as_deref_mut()
-                .and_then(|planes| planes[index].as_deref_mut());
-            let mut plane = Reconstruction::prepare(component, samples)?;
+                .and_then(|planes| planes[index].as_deref_mut())
+                .unwrap_or(head);
+            let mut plane = Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned)?;
             if u64::from(rect.width()) * u64::from(rect.height()) < TILE_SAMPLE_FLOOR {
                 inverse_component(&mut plane, resolution, data, serial, diagnostics)?;
                 continue;
@@ -751,6 +791,7 @@ struct TileOutput<'a> {
     budget: &'a mut WorkBudget,
     slot: &'a [Option<usize>],
     image: &'a mut [DecodedComponent],
+    taken: &'a mut Vec<Option<Vec<i32>>>,
     written: &'a mut [bool],
 }
 
@@ -770,6 +811,7 @@ impl TileOutput<'_> {
         let override_settings = walk.overrides.find(index);
         let settings = TileParams::resolve(main, override_settings)?;
         let settings = settings.as_slice();
+
         if input.limits.max_memory != 0 && walk.overrides.find(index).is_some_and(|tile| tile.has_own_coding()) {
             let need = geometry::working_memory_for_tile(main, index, input.reduce, settings, self.slot);
             if need > input.limits.max_memory {
@@ -808,20 +850,96 @@ impl TileOutput<'_> {
             ppt,
         };
         stage_stop!(crate::stage::Stage::TileSetup, setup);
+
         let whole = single_tile_image(main);
-        let mut direct = if let Some(output) = output.filter(|_| whole) {
-            let planes = DirectPlanes::new(output.targets, self.slot, &self.tile.comps, self.image)?;
+
+        let direct = if let Some(output) = output.filter(|_| whole) {
+            let planes = DirectPlanes::new(
+                output.targets,
+                self.slot,
+                self.tile.comps(),
+                &self.tile.pool.res,
+                self.image,
+            )?;
             output.direct = planes.is_some();
             planes
         } else {
             None
         };
+        // Planes reconstructed outside the sample pool: the caller's I32 planes, or (when the
+        // tile is the whole image) the decoder's own image planes, as the old buffer swap did.
+        let caller_direct = direct.is_some();
+        if caller_direct {
+            // The destination replaces both usual locations for this tile's sample storage.
+            for &slot in self.slot.iter().flatten() {
+                self.image[slot].samples = Vec::new();
+            }
+        }
+        let slot_dims: [Option<(u32, u32)>; 3] = core::array::from_fn(|index| {
+            self.slot.get(index).copied().flatten().map(|slot| {
+                let info = self.image[slot].info;
+                (info.width, info.height)
+            })
+        });
+        let into_image = whole
+            && !caller_direct
+            && self.tile.comps().iter().zip(self.slot).all(|(component, slot)| {
+                slot.is_none_or(|slot| {
+                    let bounds = component.selected_resolution(&self.tile.pool.res);
+                    let info = self.image[slot].info;
+                    bounds.width() == info.width && bounds.height() == info.height
+                })
+            });
+        let mut planes = direct;
+        // Decide where this tile's reconstructed samples live: when the tile is the whole image,
+        // the image planes' own storage is taken out and reconstructed directly, then moved
+        // back (the old buffer swap); otherwise one samples arena in the pool holds every
+        // component plane of this tile.
+        let taken = &mut self.taken;
+        {
+            let pool = &mut self.tile.pool;
+            let comps = self.tile.comps.clone();
+            pool.samples.clear();
+            if into_image {
+                resize(taken, pool.comps[idx(comps.clone())].len())?;
+            }
+            for (index, component) in pool.comps[idx(comps.clone())].iter_mut().enumerate() {
+                let selected = self.slot.get(index).copied().flatten();
+                let count = if caller_direct || selected.is_none() {
+                    0
+                } else {
+                    let finest =
+                        pool.res[component.res.start as usize + component.minimum_num_resolutions as usize - 1].rect;
+                    sample_count(finest.width(), finest.height())?
+                };
+                if into_image {
+                    if let Some(slot) = selected {
+                        let mut plane = core::mem::take(&mut self.image[slot].samples);
+                        resize(&mut plane, count)?;
+                        // Owned planes are zeroed here; caller-owned I32 planes are not.
+                        plane.fill(0);
+                        taken[index] = Some(plane);
+                    }
+                    component.samples = 0..0;
+                } else {
+                    component.samples = append_samples(&mut pool.samples, count)?;
+                    if count != 0 {
+                        pool.samples[component.samples.clone()].fill(0);
+                    }
+                }
+            }
+        }
+        // Nothing borrows `self.image` itself: the image planes' storage was taken out above
+        // and is moved back after reconstruction, so the decode chain only borrows `taken`.
+        if into_image {
+            planes = Some(DirectPlanes::from_owned(taken));
+        }
         let jobs = input
             .params
             .executor
             .filter(|_| {
-                self.tile.comps.iter().zip(self.slot).any(|(component, slot)| {
-                    let rect = component.selected_resolution();
+                self.tile.comps().iter().zip(self.slot).any(|(component, slot)| {
+                    let rect = component.selected_resolution(&self.tile.pool.res);
                     slot.is_some() && u64::from(rect.width()) * u64::from(rect.height()) >= TILE_SAMPLE_FLOOR
                 })
             })
@@ -830,31 +948,28 @@ impl TileOutput<'_> {
         let decoded = timed!(
             crate::stage::Stage::Packets,
             t2::read_packets(self.tier2, self.tile, packet_input, self.budget, diagnostics)
-        )
-        .and_then(|decoded| {
-            if direct.is_some() {
-                // The destination replaces both usual locations for this tile's sample storage.
-                for (component, slot) in self.tile.comps.iter_mut().zip(self.slot) {
-                    if let Some(slot) = *slot {
-                        component.samples = Vec::new();
-                        self.image[slot].samples = Vec::new();
-                    }
-                }
-            } else if whole {
-                for (component, slot) in self.tile.comps.iter_mut().zip(self.slot) {
-                    if let Some(slot) = *slot
-                        && self.image[slot].samples.capacity() > component.samples.capacity()
-                    {
-                        // The tile is the image. Keep one allocation per component across requests.
-                        core::mem::swap(&mut component.samples, &mut self.image[slot].samples);
-                    }
-                }
-            }
+        );
+        // Each stage is a separate statement so the closures (and the plane borrows they take)
+        // end before the next stage starts.
+        let decoded = decoded.and_then(|decoded| {
+            let pool = &mut self.tile.pool;
+            let comps = self.tile.comps.clone();
+            let blocks = blocks::Blocks {
+                res: &pool.res,
+                bands: &pool.bands,
+                precincts: &pool.precincts,
+                cblks: &pool.cblks,
+                segs: &pool.segs,
+                chunks: &pool.chunks,
+            };
             let mut components = Components {
-                parts: &mut self.tile.comps,
+                comps: &mut pool.comps[idx(comps.clone())],
+                blocks,
+                samples: &mut pool.samples,
                 resolutions: decoded,
                 slots: self.slot,
-                direct: direct.as_mut().map(DirectPlanes::as_mut),
+                direct: planes.as_mut().map(DirectPlanes::as_mut),
+                direct_owned: !caller_direct,
             };
             if let Some(result) =
                 jobs.and_then(|jobs| components.parallel_inverse(jobs, self.workers, self.serial, data, diagnostics))
@@ -864,15 +979,14 @@ impl TileOutput<'_> {
                 components.inverse(data, self.serial, diagnostics)?;
             }
             Ok(decoded)
-        })
-        .and_then(|decoded| {
+        });
+        let decoded = decoded.and_then(|decoded| {
             if coding.mct != 0 && input.params.components.is_none() {
                 if whole {
-                    fused_mct = whole_mct_rect(&self.tile.comps, decoded).filter(|rect| {
-                        self.slot[..3].iter().all(|slot| {
-                            slot.is_some_and(|slot| {
-                                let info = self.image[slot].info;
-                                info.width == rect.width() && info.height == rect.height()
+                    fused_mct = whole_mct_rect(self.tile.comps(), &self.tile.pool.res, decoded).filter(|rect| {
+                        self.slot[..3].iter().zip(slot_dims).all(|(slot, dims)| {
+                            slot.is_some_and(|_| {
+                                dims.is_some_and(|(width, height)| width == rect.width() && height == rect.height())
                             })
                         })
                     });
@@ -881,8 +995,9 @@ impl TileOutput<'_> {
                     timed!(
                         crate::stage::Stage::Colour,
                         transform_colour(
-                            &mut self.tile.comps,
-                            direct.as_mut().map(DirectPlanes::as_mut),
+                            &mut self.tile.pool,
+                            self.tile.comps.clone(),
+                            planes.as_mut().map(DirectPlanes::as_mut),
                             decoded,
                             diagnostics,
                             jobs,
@@ -891,71 +1006,122 @@ impl TileOutput<'_> {
                 }
             }
             Ok(decoded)
-        })
-        .map_err(|error| {
+        });
+        let decoded = decoded.map_err(|error| {
             if !error.message().is_empty() {
                 diagnostics.error(error.message());
             }
             Error::static_message(error.kind(), "Failed to decode.\n")
         })?;
         walk.after_tile(index, diagnostics)?;
+
         if let Some(rect) = fused_mct {
-            let reversible = self.tile.comps[0].reversible;
+            let reversible = self.tile.comps()[0].reversible;
             let finishes = std::array::from_fn(|index| {
                 let sampling = main.comps[index];
-                mct::Finish::new(sampling.prec, sampling.sgnd != 0, self.tile.comps[index].reversible)
+                mct::Finish::new(sampling.prec, sampling.sgnd != 0, self.tile.comps()[index].reversible)
             });
-            let planes: [&mut [i32]; 3] = if let Some(planes) = &mut direct {
+            let planes: [&mut [i32]; 3] = if let Some(planes) = &mut planes {
                 let [Some(y), Some(u), Some(v), ..] = planes.as_mut() else {
-                    unreachable!("the three MCT components have validated direct planes")
+                    unreachable!("the three MCT components have validated planes")
                 };
                 [y, u, v]
             } else {
-                let [y, u, v, ..] = self.tile.comps.as_mut_slice() else {
+                let comps = self.tile.comps.clone();
+                let pool = &mut self.tile.pool;
+                let [a, b, c, ..] = &pool.comps[idx(comps)] else {
                     unreachable!("the tile has three compatible MCT components")
                 };
-                [&mut y.samples, &mut u.samples, &mut v.samples]
+                sample_slices3(
+                    &mut pool.samples,
+                    [a.samples.clone(), b.samples.clone(), c.samples.clone()],
+                )
             };
             timed!(
                 crate::stage::Stage::Colour,
                 finish_whole_mct(planes, reversible, finishes, rect, jobs)
             );
         }
-        for (index, (component, (&resolution, slot))) in self
-            .tile
-            .comps
-            .iter_mut()
-            .zip(decoded.iter().zip(self.slot))
-            .enumerate()
-        {
-            let Some(slot) = *slot else { continue };
-            if fused_mct.is_some() && index < 3 {
-                if direct.is_none() {
+        // The two modes are separate loops so the caller-plane borrow (`planes`) never overlaps
+        // the taken-image-plane moves below.
+        if caller_direct {
+            for (index, (&resolution, slot)) in decoded.iter().zip(self.slot).enumerate() {
+                let Some(slot) = *slot else { continue };
+                let pool = &mut self.tile.pool;
+                let comps = self.tile.comps.clone();
+                let component = &pool.comps[comps.start as usize + index];
+                if fused_mct.is_some() && index < 3 {
                     self.image[slot].resolution = resolution;
-                    core::mem::swap(&mut component.samples, &mut self.image[slot].samples);
+                    self.written[slot] = true;
+                    continue;
                 }
-                self.written[slot] = true;
-                continue;
-            }
-            let sampling = main.comps[index];
-            let finish = mct::Finish::new(sampling.prec, sampling.sgnd != 0, component.reversible);
-            self.written[slot] |= if let Some(planes) = &mut direct {
-                let samples = planes.as_mut()[index]
-                    .as_deref_mut()
+                let sampling = main.comps[index];
+                let finish = mct::Finish::new(sampling.prec, sampling.sgnd != 0, component.reversible);
+                let samples = planes
+                    .as_mut()
+                    .and_then(|planes| planes.as_mut().get_mut(index).and_then(Option::as_deref_mut))
                     .expect("selected components have direct planes");
-                timed!(
+                self.written[slot] |= timed!(
                     crate::stage::Stage::Finish,
-                    finish_tile_component(component, resolution, samples, finish, jobs)
-                )
-            } else {
-                timed!(
+                    finish_tile_component(component, &pool.res, resolution, samples, finish, jobs)
+                );
+            }
+        } else {
+            for (index, (&resolution, slot)) in decoded.iter().zip(self.slot).enumerate() {
+                let Some(slot) = *slot else { continue };
+                let pool = &mut self.tile.pool;
+                let comps = self.tile.comps.clone();
+                let component = &pool.comps[comps.start as usize + index];
+                if fused_mct.is_some() && index < 3 {
+                    self.image[slot].resolution = resolution;
+                    if into_image {
+                        // Move the reconstructed plane back into the image; no samples are copied.
+                        self.image[slot].samples = taken[index].take().expect("into-image components hold their plane");
+                    } else {
+                        let samples = &pool.samples[component.samples.clone()];
+                        let target = &mut self.image[slot];
+                        resize(&mut target.samples, samples.len())?;
+                        target.samples.copy_from_slice(samples);
+                    }
+                    self.written[slot] = true;
+                    continue;
+                }
+                if into_image {
+                    // Move the reconstructed plane back into the image; no samples are copied.
+                    self.image[slot].samples = taken[index].take().expect("into-image components hold their plane");
+                }
+                let sampling = main.comps[index];
+                let finish = mct::Finish::new(sampling.prec, sampling.sgnd != 0, component.reversible);
+                let plane = CompPlane {
+                    comp: component,
+                    res: &pool.res,
+                    samples: &pool.samples[component.samples.clone()],
+                };
+                self.written[slot] |= timed!(
                     crate::stage::Stage::Finish,
-                    copy_component(component, resolution, finish, &mut self.image[slot], whole, jobs)
-                )?
-            };
+                    copy_component(&plane, resolution, finish, &mut self.image[slot], into_image, jobs)
+                )?;
+            }
         }
         Ok(())
     }
+}
+
+/// Split the samples pool into the three contiguous component ranges of a fused MCT.
+fn sample_slices3(samples: &mut [i32], ranges: [Range<usize>; 3]) -> [&mut [i32]; 3] {
+    let base = ranges[0].start;
+    let rest = &mut samples[base..];
+    let (a, rest) = rest.split_at_mut(ranges[0].end - ranges[0].start);
+    let (b, rest) = rest.split_at_mut(ranges[1].end - ranges[1].start);
+    let (c, _) = rest.split_at_mut(ranges[2].end - ranges[2].start);
+    [a, b, c]
+}
+
+/// One component's decoded plane in the tile pool.
+struct CompPlane<'a> {
+    comp: &'a TileComp,
+    res: &'a [Resolution],
+    samples: &'a [i32],
 }
 
 // The Second Life and OpenSim profiles both admit eight components at most.
@@ -975,12 +1141,13 @@ impl<'a> DirectPlanes<'a> {
         targets: &'a mut [I32Plane<'_>],
         slots: &[Option<usize>],
         components: &[TileComp],
+        res: &[Resolution],
         image: &[DecodedComponent],
     ) -> Result<Option<Self>, Error> {
         if targets.len() != image.len()
             || slots.iter().zip(components).any(|(slot, component)| {
                 slot.is_some_and(|slot| {
-                    let bounds = component.selected_resolution();
+                    let bounds = component.selected_resolution(res);
                     let info = image[slot].info;
                     bounds.width() != info.width || bounds.height() != info.height
                 })
@@ -1019,6 +1186,28 @@ impl<'a> DirectPlanes<'a> {
             Self::Inline { planes, count } => &mut planes[..*count],
             Self::Heap(planes) => planes,
         }
+    }
+
+    /// One plane per component, borrowed from storage taken out of the decoder's own image
+    /// buffers. Used when the tile is the whole image, so reconstruction writes the image planes
+    /// directly; the storage is moved back into the image afterwards, without copying samples.
+    fn from_owned(taken: &'a mut [Option<Vec<i32>>]) -> Self {
+        let count = taken.len();
+        let mut map = if count <= INLINE_COMPONENTS {
+            Self::Inline {
+                planes: std::array::from_fn(|_| None),
+                count,
+            }
+        } else {
+            let mut planes = Vec::new();
+            planes.resize_with(count, || None);
+            Self::Heap(planes)
+        };
+        let planes = map.as_mut();
+        for (plane, taken) in planes.iter_mut().zip(taken) {
+            *plane = taken.as_deref_mut();
+        }
+        map
     }
 }
 
@@ -1085,6 +1274,7 @@ fn inverse_component(
 
 struct Reconstruction<'a> {
     res: &'a [Resolution],
+    blocks: blocks::Blocks<'a>,
     stride: usize,
     reversible: bool,
     roishift: u8,
@@ -1095,22 +1285,24 @@ struct Reconstruction<'a> {
 }
 
 impl<'a> Reconstruction<'a> {
-    fn prepare(component: &'a mut TileComp, direct: Option<&'a mut [i32]>) -> Result<Self, Error> {
-        let finest = component.selected_resolution();
+    /// `samples` is this component's destination plane (a pool slice, an image plane or a
+    /// caller-owned plane), already sized; owned planes were zeroed when their storage was assigned.
+    fn prepare(
+        component: TileComp,
+        blocks: blocks::Blocks<'a>,
+        samples: &'a mut [i32],
+        owned: bool,
+    ) -> Result<Self, Error> {
+        let finest = component.selected_resolution(blocks.res);
         let count = sample_count(finest.width(), finest.height())?;
-        // Owned storage is cleared below. Caller-owned I32 planes may contain old samples.
-        let known_zero = direct.is_none();
-        let samples = if let Some(samples) = direct {
-            debug_assert_eq!(samples.len(), count);
-            // The block walk covers the plane, writing zeros for blocks with no packet data.
-            samples
-        } else {
-            resize(&mut component.samples, count)?;
-            component.samples.fill(0);
-            &mut component.samples
-        };
+        debug_assert_eq!(samples.len(), count);
+        // Caller-owned I32 planes may contain old samples; the block walk covers the plane,
+        // writing zeros for blocks with no packet data.
+        let known_zero = owned;
         Ok(Self {
-            res: &component.res[..component.minimum_num_resolutions as usize],
+            res: &blocks.res[component.res.start as usize
+                ..component.res.start as usize + component.minimum_num_resolutions as usize],
+            blocks,
             stride: finest.width() as usize,
             reversible: component.reversible,
             roishift: component.roishift,
@@ -1221,10 +1413,10 @@ fn inverse_coarse_wavelets(
     Ok(())
 }
 
-fn whole_mct_rect(components: &[TileComp], resolutions: &[u32]) -> Option<Rect> {
+fn whole_mct_rect(components: &[TileComp], res: &[Resolution], resolutions: &[u32]) -> Option<Rect> {
     let [a, b, c, ..] = components else { return None };
     let [ra, rb, rc, ..] = resolutions else { return None };
-    let rect = a.selected_resolution();
+    let rect = a.selected_resolution(res);
     let requested = a.minimum_num_resolutions - 1;
     // A reduced or differently shaped plane needs the existing separate finish path.
     (*ra == *rb
@@ -1232,8 +1424,8 @@ fn whole_mct_rect(components: &[TileComp], resolutions: &[u32]) -> Option<Rect> 
         && *ra >= requested
         && a.minimum_num_resolutions == b.minimum_num_resolutions
         && a.minimum_num_resolutions == c.minimum_num_resolutions
-        && rect == b.selected_resolution()
-        && rect == c.selected_resolution()
+        && rect == b.selected_resolution(res)
+        && rect == c.selected_resolution(res)
         && rect.width() != 0
         && rect.height() != 0)
         .then_some(rect)
@@ -1263,24 +1455,28 @@ fn finish_whole_mct(
 }
 
 fn transform_colour(
-    components: &mut [TileComp],
+    pool: &mut TilePool,
+    comps: Range<u32>,
     direct: Option<&mut [Option<&mut [i32]>]>,
     resolutions: &[u32],
     diagnostics: &mut Diagnostics,
     jobs: Option<Jobs<'_>>,
 ) -> Result<(), Error> {
-    let count = components.len();
-    let [a, b, c, ..] = components else {
+    let count = (comps.end - comps.start) as usize;
+    let [a, b, c, ..] = &pool.comps[idx(comps)] else {
         diagnostics.error_fmt(format_args!(
             "Number of components ({count}) is inconsistent with a MCT. Skip the MCT step.\n"
         ));
         return Ok(());
     };
-    let rect = a.selected_resolution();
+    let rect = a.selected_resolution(&pool.res);
     let [y, u, v]: [&mut [i32]; 3] = if let Some([Some(y), Some(u), Some(v), ..]) = direct {
         [y, u, v]
     } else {
-        [&mut a.samples, &mut b.samples, &mut c.samples]
+        sample_slices3(
+            &mut pool.samples,
+            [a.samples.clone(), b.samples.clone(), c.samples.clone()],
+        )
     };
     if resolutions[0] != resolutions[1]
         || resolutions[0] != resolutions[2]
@@ -1313,6 +1509,7 @@ fn transform_colour(
 
 fn finish_tile_component(
     source: &TileComp,
+    res: &[Resolution],
     resolution: u32,
     samples: &mut [i32],
     finish: mct::Finish,
@@ -1321,10 +1518,10 @@ fn finish_tile_component(
     if samples.is_empty() {
         return false;
     }
-    let actual = source.res[resolution.min(source.minimum_num_resolutions - 1) as usize].rect;
+    let actual = res[(source.res.start + resolution.min(source.minimum_num_resolutions - 1)) as usize].rect;
     finish_whole(
         samples,
-        source.selected_resolution().width() as usize,
+        source.selected_resolution(res).width() as usize,
         actual,
         finish,
         jobs,
@@ -1353,26 +1550,40 @@ fn finish_whole(samples: &mut [i32], stride: usize, actual: Rect, finish: mct::F
 }
 
 fn copy_component(
-    source: &mut TileComp,
+    plane: &CompPlane<'_>,
     resolution: u32,
     finish: mct::Finish,
     target: &mut DecodedComponent,
-    whole: bool,
+    into_target: bool,
     jobs: Option<Jobs<'_>>,
 ) -> Result<bool, Error> {
+    let CompPlane {
+        comp: source,
+        res,
+        samples,
+    } = *plane;
     target.resolution = resolution;
-    if source.samples.is_empty() {
-        if whole {
-            target.samples.clear();
+    if into_target {
+        // The tile is the image and was reconstructed straight into the target plane.
+        if target.samples.is_empty() {
+            return Ok(false);
         }
+        let requested = source.selected_resolution(res);
+        let actual = res[(source.res.start + resolution.min(source.minimum_num_resolutions - 1)) as usize].rect;
+        finish_whole(&mut target.samples, requested.width() as usize, actual, finish, jobs);
+        return Ok(true);
+    }
+    if samples.is_empty() {
+        target.samples.clear();
         return Ok(false);
     }
-    let requested = source.selected_resolution();
-    let actual = source.res[resolution.min(source.minimum_num_resolutions - 1) as usize].rect;
+    let requested = source.selected_resolution(res);
+    let actual = res[(source.res.start + resolution.min(source.minimum_num_resolutions - 1)) as usize].rect;
     let stride = requested.width() as usize;
-    if whole && requested.width() == target.info.width && requested.height() == target.info.height {
-        finish_whole(&mut source.samples, stride, actual, finish, jobs);
-        core::mem::swap(&mut source.samples, &mut target.samples);
+    if requested.width() == target.info.width && requested.height() == target.info.height {
+        resize(&mut target.samples, samples.len())?;
+        target.samples.copy_from_slice(samples);
+        finish_whole(&mut target.samples, stride, actual, finish, jobs);
         return Ok(true);
     }
 
@@ -1396,7 +1607,7 @@ fn copy_component(
     let target_y = (area.y0 - y0) as usize;
     let target_stride = info.width as usize;
     let rows = area.height() as usize;
-    let input = &source.samples[source_y * stride..(source_y + rows) * stride];
+    let input = &samples[source_y * stride..(source_y + rows) * stride];
     let output = &mut target.samples[target_y * target_stride..(target_y + rows) * target_stride];
     let copy = |(input, output): (&[i32], &mut [i32])| {
         for (src, dst) in input.chunks_exact(stride).zip(output.chunks_exact_mut(target_stride)) {

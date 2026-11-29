@@ -9,28 +9,43 @@ use crate::error::Diagnostics;
 use crate::executor::{Jobs, MAX_JOBS};
 use crate::geometry::Rect;
 use crate::t1::{self, Destination};
-use crate::tile::{Band, CodeBlock, Resolution, resize};
+use crate::tile::{Band, CodeBlock, Precinct, Resolution, Segment, idx, resize};
 use core::cmp::Reverse;
 use core::ops::Range;
+
+/// A read-only view of the tile pool's block-related arrays, shared by every plane of a tile.
+/// The parent structs address their children with ranges into these slices.
+#[derive(Clone, Copy)]
+pub(super) struct Blocks<'a> {
+    pub(super) res: &'a [Resolution],
+    pub(super) bands: &'a [Band],
+    pub(super) precincts: &'a [Precinct],
+    pub(super) cblks: &'a [CodeBlock],
+    pub(super) segs: &'a [Segment],
+    pub(super) chunks: &'a [Range<usize>],
+}
 
 struct Block<'a> {
     code: &'a CodeBlock,
     band: &'a Band,
+    segs: &'a [Segment],
+    chunks: &'a [Range<usize>],
     x: usize,
     y: usize,
 }
 
-fn blocks<const RESTRICT: bool>(
-    resolutions: &[Resolution],
+fn blocks<'a, const RESTRICT: bool>(
+    view: Blocks<'a>,
+    resolutions: &'a [Resolution],
     output_rows: Range<usize>,
-) -> impl Iterator<Item = Block<'_>> {
+) -> impl Iterator<Item = Block<'a>> {
     resolutions.iter().enumerate().flat_map(move |(index, resolution)| {
         let coarser = index.checked_sub(1).map(|r| resolutions[r].rect);
         let output_rows = output_rows.clone();
-        resolution.bands.iter().flat_map(move |band| {
+        view.bands[idx(resolution.bands.clone())].iter().flat_map(move |band| {
             let horizontal = coarser.map_or(0, |r| if band.bandno & 1 == 0 { 0 } else { r.width() });
             let vertical = coarser.map_or(0, |r| if band.bandno & 2 == 0 { 0 } else { r.height() });
-            let precincts = band.precincts.as_slice();
+            let precincts = &view.precincts[idx(band.precincts.clone())];
             let source_rows = |y: usize| (band.rect.y0 as usize).saturating_add(y.saturating_sub(vertical as usize));
             let rows = source_rows(output_rows.start)..source_rows(output_rows.end);
             let precincts = if RESTRICT {
@@ -41,7 +56,7 @@ fn blocks<const RESTRICT: bool>(
             precincts
                 .iter()
                 .flat_map(move |precinct| {
-                    let codes = precinct.cblks.as_slice();
+                    let codes = &view.cblks[idx(precinct.cblks.clone())];
                     if RESTRICT {
                         overlapping_rows(codes, &rows, |code| code.rect)
                     } else {
@@ -52,6 +67,8 @@ fn blocks<const RESTRICT: bool>(
                 .map(move |code| Block {
                     code,
                     band,
+                    segs: &view.segs[idx(code.segs.clone())],
+                    chunks: code.chunk_ranges(view.chunks),
                     x: (code.rect.x0 - band.rect.x0 + horizontal) as usize,
                     y: (code.rect.y0 - band.rect.y0 + vertical) as usize,
                 })
@@ -105,9 +122,9 @@ impl Coding {
                 orient: block.band.bandno,
                 roishift: self.roishift,
                 cblksty: self.style,
-                segments: &code.segs[..code.real_num_segs as usize],
+                segments: &block.segs[..code.real_num_segs as usize],
             },
-            code.chunks.iter().map(|chunk| &data[chunk.clone()]),
+            block.chunks.iter().map(|chunk| &data[chunk.clone()]),
             Destination {
                 samples,
                 offset: (block.y - origin) * self.stride + block.x,
@@ -128,12 +145,12 @@ pub(super) fn decode(
 ) -> Result<(), Error> {
     let coding = Coding::new(component);
     if component.known_zero && !component.reversible && component.samples.len() >= (1 << 18) {
-        for block in blocks::<false>(component.res, 0..0) {
+        for block in blocks::<false>(component.blocks, component.res, 0..0) {
             coding.decode::<true>(&block, component.samples, 0, data, scratch, diagnostics)?;
         }
         return Ok(());
     }
-    for block in blocks::<false>(component.res, 0..0) {
+    for block in blocks::<false>(component.blocks, component.res, 0..0) {
         coding.decode::<false>(&block, component.samples, 0, data, scratch, diagnostics)?;
     }
     Ok(())
@@ -160,15 +177,15 @@ struct Row {
 
 fn estimate_rows(component: &Reconstruction<'_>, rows: &mut [Row]) -> Option<u64> {
     let mut total = 0_u64;
-    for block in blocks::<false>(component.res, 0..0) {
+    for block in blocks::<false>(component.blocks, component.res, 0..0) {
         let end = block.y + block.code.rect.height() as usize;
         if end > rows.len() {
             return None;
         }
-        let bytes = block.code.chunks.iter().map(|chunk| chunk.len() as u64).sum::<u64>();
+        let bytes = block.chunks.iter().map(|chunk| chunk.len() as u64).sum::<u64>();
         let samples = u64::from(block.code.rect.width()) * u64::from(block.code.rect.height());
         // Empty blocks only clear their output rows. Give them less weight than coded blocks.
-        let sample_cost = if block.code.chunks.is_empty() {
+        let sample_cost = if block.chunks.is_empty() {
             samples.div_ceil(2)
         } else {
             samples
@@ -184,6 +201,7 @@ fn estimate_rows(component: &Reconstruction<'_>, rows: &mut [Row]) -> Option<u64
 
 struct Work<'a> {
     coding: Coding,
+    view: Blocks<'a>,
     resolutions: &'a [Resolution],
     rows: Range<usize>,
     samples: &'a mut [i32],
@@ -246,6 +264,7 @@ pub(super) fn parallel_decode_tile(
         let (plane_rows, remaining) = rows.split_at(height);
         rows = remaining;
         let coding = Coding::new(plane);
+        let view = plane.blocks;
         let resolutions = plane.res;
         let mut output = &mut *plane.samples;
         let mut origin = 0;
@@ -256,6 +275,7 @@ pub(super) fn parallel_decode_tile(
             origin = end;
             Some(Work {
                 coding,
+                view,
                 resolutions,
                 rows,
                 samples,
@@ -296,6 +316,7 @@ pub(super) fn parallel_decode_tile(
     jobs.run(batch, |(task, worker)| {
         let Work {
             coding,
+            view,
             resolutions,
             rows,
             samples,
@@ -303,7 +324,7 @@ pub(super) fn parallel_decode_tile(
         } = task;
         let mut diagnostics = Diagnostics::new(false);
         let origin = rows.start;
-        worker.result = Some(blocks::<true>(resolutions, rows).try_for_each(|block| {
+        worker.result = Some(blocks::<true>(view, resolutions, rows).try_for_each(|block| {
             coding.decode::<false>(
                 &block,
                 samples,

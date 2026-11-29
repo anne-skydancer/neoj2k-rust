@@ -47,8 +47,9 @@
 use crate::error::Diagnostics;
 use crate::header::{PocEntry, TileCoding};
 use crate::mem::{CType, WorkBudget, capacity_bytes};
-use crate::tile::Tile;
+use crate::tile::{TagNode, Tile};
 use crate::{Error, ErrorKind};
+use core::ops::Range;
 
 mod packet;
 mod progression;
@@ -110,7 +111,7 @@ pub(crate) fn read_packets<'work>(
     } else {
         input.layers
     };
-    let components = tile.comps.len();
+    let components = tile.comps().len();
     let Workspace {
         grid,
         seen,
@@ -139,7 +140,7 @@ pub(crate) fn read_packets<'work>(
             if deduplicate && !seen.insert(packet) {
                 return Ok(false);
             }
-            let comp = &tile.comps[packet.comp];
+            let comp = tile.comps()[packet.comp].clone();
             let last = comp.minimum_num_resolutions - 1;
             let resolution = u32::try_from(packet.res).expect("resolution index fits u32");
             let skip = skip_packet(tile, layer_limit, packet, resolution);
@@ -167,7 +168,7 @@ pub(crate) fn read_packets<'work>(
                 exhausted = true;
                 final_components = decoded
                     .iter()
-                    .zip(&tile.comps)
+                    .zip(tile.comps())
                     .filter(|(resolution, comp)| **resolution + 1 >= comp.minimum_num_resolutions)
                     .count();
                 return Ok(final_components == components);
@@ -198,13 +199,15 @@ fn packet_array<T: Copy>(
 }
 
 fn skip_packet(tile: &Tile, layer_limit: u32, packet: Packet, resolution: u32) -> bool {
-    let comp = &tile.comps[packet.comp];
+    let pool = &tile.pool;
+    let comp = &pool.comps[tile.comps.start as usize + packet.comp];
     if packet.layer >= layer_limit || resolution >= comp.minimum_num_resolutions {
         return true;
     }
     // The packet reader traverses unselected components, too. Selection happens only in Tier 1.
-    !comp.res[packet.res].bands.iter().any(|band| {
-        let precinct = &band.precincts[packet.precinct];
+    let res = &pool.res[comp.res.start as usize + packet.res];
+    !pool.bands[crate::tile::idx(res.bands.clone())].iter().any(|band| {
+        let precinct = &pool.precincts[band.precincts.start as usize + packet.precinct];
         band.area_of_interest(precinct.rect, comp.reversible)
     })
 }
@@ -252,7 +255,7 @@ impl<'a> Bio<'a> {
         true
     }
 
-    fn bit(&mut self) -> u32 {
+    pub(crate) fn bit(&mut self) -> u32 {
         if self.bits_left == 0 {
             self.refill();
         }
@@ -326,55 +329,36 @@ impl<'a> Bio<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TagNode {
-    value: i32,
-    low: i32,
-}
-
-impl TagNode {
-    // OpenJPEG's sentinel also bounds how far an unterminated tag code is read.
-    const MAX_VALUE: i32 = 999;
-    const UNSET: Self = Self {
-        value: Self::MAX_VALUE,
-        low: 0,
-    };
-
-    fn decode(&mut self, bio: &mut Bio<'_>, inherited_low: i32, threshold: i32) -> i32 {
-        let mut low = inherited_low.max(self.low);
-        while low < threshold && low < self.value {
-            if bio.bit() != 0 {
-                self.value = low;
-                break;
-            }
-            low += 1;
-        }
-        self.low = low;
-        low
-    }
-}
-
 /// Flat tag tree, with leaf rows first and successive parent levels ending at the root.
-#[derive(Debug, Default)]
+/// The nodes live in the tile pool's `nodes`; the tree keeps the range.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TagTree {
     width: usize,
     height: usize,
-    nodes: Vec<TagNode>,
+    pub(crate) nodes: Range<u32>,
 }
 
 fn oversized_tree() -> Error {
-    Error::new(ErrorKind::Limit, "Packet tag tree dimensions are too large\n")
+    Error::new(
+        ErrorKind::Limit,
+        "Packet tag tree dimensions are too large
+",
+    )
+}
+
+fn tree_no_memory() -> Error {
+    Error::static_message(
+        ErrorKind::NoMemory,
+        "Not enough memory for a packet tag tree
+",
+    )
 }
 
 impl TagTree {
-    pub(crate) fn retained_bytes(&self) -> u64 {
-        capacity_bytes(&self.nodes)
-    }
-
     #[cfg(test)]
-    pub(crate) fn new(width: u32, height: u32) -> Result<Self, Error> {
+    pub(crate) fn new(width: u32, height: u32, nodes: &mut Vec<TagNode>) -> Result<Self, Error> {
         let mut tree = Self::default();
-        tree.configure(width, height, Self::node_count(width, height)?)?;
+        tree.configure(width, height, Self::node_count(width, height)?, nodes)?;
         Ok(tree)
     }
 
@@ -393,32 +377,49 @@ impl TagTree {
         Ok(total)
     }
 
-    pub(crate) fn configure(&mut self, width: u32, height: u32, total: usize) -> Result<(), Error> {
-        self.nodes
-            .try_reserve_exact(total.saturating_sub(self.nodes.len()))
-            .map_err(|_| Error::static_message(ErrorKind::NoMemory, "Not enough memory for a packet tag tree\n"))?;
-        self.nodes.clear();
-        self.nodes.resize(total, TagNode::UNSET);
+    /// Append `total` unset nodes to the pool's `nodes` and point this tree at them.
+    pub(crate) fn configure(
+        &mut self,
+        width: u32,
+        height: u32,
+        total: usize,
+        nodes: &mut Vec<TagNode>,
+    ) -> Result<(), Error> {
+        let start = nodes.len();
+        nodes.try_reserve(total).map_err(|_| tree_no_memory())?;
+        nodes.resize(start + total, TagNode::UNSET);
         self.width = usize::try_from(width).map_err(|_| oversized_tree())?;
         self.height = usize::try_from(height).map_err(|_| oversized_tree())?;
+        let end = start + total;
+        let start = u32::try_from(start).map_err(|_| tree_no_memory())?;
+        let end = u32::try_from(end).map_err(|_| tree_no_memory())?;
+        self.nodes = start..end;
         Ok(())
     }
 
     /// Decodes the path from the root to `leaf` and reports whether its tag is below `threshold`.
     /// Each call retains the bits already decoded for later calls in the same precinct.
-    pub(crate) fn decode(&mut self, bio: &mut Bio<'_>, leaf: u32, threshold: i32) -> Result<bool, Error> {
-        self.decode_until(bio, leaf, threshold).map(|value| value < threshold)
+    /// `nodes` is this tree's slice of the pool's node storage.
+    pub(crate) fn decode(
+        &self,
+        nodes: &mut [TagNode],
+        bio: &mut Bio<'_>,
+        leaf: u32,
+        threshold: i32,
+    ) -> Result<bool, Error> {
+        self.decode_until(nodes, bio, leaf, threshold)
+            .map(|value| value < threshold)
     }
 
     /// Decodes a complete tag. Each descendant starts consuming bits only after its
     /// parent's value is known, so a single walk matches increasing the threshold one at a time.
-    fn decode_value(&mut self, bio: &mut Bio<'_>, leaf: u32) -> Result<i32, Error> {
-        self.decode_until(bio, leaf, TagNode::MAX_VALUE + 1)
+    fn decode_value(&self, nodes: &mut [TagNode], bio: &mut Bio<'_>, leaf: u32) -> Result<i32, Error> {
+        self.decode_until(nodes, bio, leaf, TagNode::MAX_VALUE + 1)
     }
 
-    fn decode_until(&mut self, bio: &mut Bio<'_>, leaf: u32, threshold: i32) -> Result<i32, Error> {
+    fn decode_until(&self, nodes: &mut [TagNode], bio: &mut Bio<'_>, leaf: u32, threshold: i32) -> Result<i32, Error> {
         let leaf = usize::try_from(leaf).map_err(|_| invalid_leaf())?;
-        if let [node] = self.nodes.as_mut_slice()
+        if let [node] = nodes
             && leaf == 0
         {
             node.decode(bio, 0, threshold);
@@ -430,10 +431,13 @@ impl TagTree {
 
         // At most 32 ceil-halvings bring a u32 width and height to the root.
         let mut path = [0; 33];
+
         let mut depth = 0;
         let mut offset = 0;
         let (mut width, mut height) = (self.width, self.height);
+
         let (mut x, mut y) = (leaf % width, leaf / width);
+
         loop {
             path[depth] = offset + y * width + x;
             depth += 1;
@@ -450,9 +454,9 @@ impl TagTree {
 
         let mut low = 0;
         for &index in path[..depth].iter().rev() {
-            low = self.nodes[index].decode(bio, low, threshold);
+            low = nodes[index].decode(bio, low, threshold);
         }
-        Ok(self.nodes[leaf].value)
+        Ok(nodes[leaf].value)
     }
 }
 
@@ -464,7 +468,7 @@ fn invalid_leaf() -> Error {
 mod tests {
     use super::*;
     use crate::geometry::Rect;
-    use crate::tile::{Band, CodeBlock, Precinct, Resolution, TileComp};
+    use crate::tile::{Band, CodeBlock, Precinct, Resolution, TileComp, TilePool, append};
 
     fn single_block(cblksty: u8) -> Tile {
         let rect = Rect {
@@ -473,41 +477,47 @@ mod tests {
             x1: 2,
             y1: 2,
         };
-        let precinct = Precinct {
+        let mut pool = TilePool::default();
+        let incl = TagTree::new(1, 1, &mut pool.nodes).unwrap();
+        let imsb = TagTree::new(1, 1, &mut pool.nodes).unwrap();
+        let cblks = append(&mut pool.cblks, 1).unwrap();
+        pool.cblks[cblks.start as usize].reset(rect);
+        let precincts = append(&mut pool.precincts, 1).unwrap();
+        pool.precincts[precincts.start as usize] = Precinct {
             rect,
             cw: 1,
             ch: 1,
-            cblks: vec![CodeBlock::default()],
-            incl: TagTree::new(1, 1).unwrap(),
-            imsb: TagTree::new(1, 1).unwrap(),
+            cblks,
+            incl,
+            imsb,
         };
-        let band = Band {
+        let bands = append(&mut pool.bands, 1).unwrap();
+        pool.bands[bands.start as usize] = Band {
             rect,
             numbps: 8,
-            precincts: vec![precinct],
+            precincts,
             ..Band::default()
         };
-        let res = Resolution {
+        let res = append(&mut pool.res, 1).unwrap();
+        pool.res[res.start as usize] = Resolution {
             rect,
             pw: 1,
             ph: 1,
             pdx: 1,
             pdy: 1,
-            bands: vec![band],
+            bands,
         };
-        let comp = TileComp {
+        let comps = append(&mut pool.comps, 1).unwrap();
+        pool.comps[comps.start as usize] = TileComp {
             rect,
             dx: 1,
             dy: 1,
             cblksty,
             minimum_num_resolutions: 1,
-            res: vec![res],
+            res,
             ..TileComp::default()
         };
-        Tile {
-            rect,
-            comps: vec![comp],
-        }
+        Tile { rect, pool, comps }
     }
 
     fn stream<'data, 'cursor, 'ppm>(data: &'data [u8], numlayers: u16) -> PacketInput<'data, 'cursor, 'ppm> {
@@ -529,7 +539,28 @@ mod tests {
     }
 
     fn first_block(tile: &Tile) -> &CodeBlock {
-        &tile.comps[0].res[0].bands[0].precincts[0].cblks[0]
+        let pool = &tile.pool;
+        let comp = &pool.comps[tile.comps.start as usize];
+        let res = &pool.res[comp.res.start as usize];
+        let band = &pool.bands[res.bands.start as usize];
+        let precinct = &pool.precincts[band.precincts.start as usize];
+        &pool.cblks[precinct.cblks.start as usize]
+    }
+
+    fn first_block_segs(tile: &Tile) -> &[crate::tile::Segment] {
+        let pool = &tile.pool;
+        first_block(tile).segments(&pool.segs)
+    }
+
+    fn first_block_chunks(tile: &Tile) -> &[Range<usize>] {
+        let pool = &tile.pool;
+        first_block(tile).chunk_ranges(&pool.chunks)
+    }
+
+    /// The tree's own slice of a node storage, as the packet reader passes it.
+    fn tree_nodes<'a>(tree: &TagTree, nodes: &'a mut [TagNode]) -> &'a mut [TagNode] {
+        let range = crate::tile::idx(tree.nodes.clone());
+        &mut nodes[range]
     }
 
     #[test]
@@ -616,21 +647,22 @@ mod tests {
 
     #[test]
     fn repeated_thresholds_share_the_decoded_root_and_leaf_values() {
-        let mut tree = TagTree::new(2, 1).unwrap();
+        let mut nodes = Vec::new();
+        let mut tree = TagTree::new(2, 1, &mut nodes).unwrap();
         let mut bio = Bio::new(&[0b1100_1000]);
-        assert!(tree.decode(&mut bio, 0, 1).unwrap());
-        assert!(!tree.decode(&mut bio, 1, 1).unwrap());
-        assert!(!tree.decode(&mut bio, 1, 2).unwrap());
-        assert!(tree.decode(&mut bio, 1, 3).unwrap());
+        assert!(tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 0, 1).unwrap());
+        assert!(!tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 1, 1).unwrap());
+        assert!(!tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 1, 2).unwrap());
+        assert!(tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 1, 3).unwrap());
         assert!(!bio.overrun());
 
         let mut next = Bio::new(&[]);
-        assert!(tree.decode(&mut next, 0, 1).unwrap());
-        assert!(tree.decode(&mut next, 1, 3).unwrap());
+        assert!(tree.decode(tree_nodes(&tree, &mut nodes), &mut next, 0, 1).unwrap());
+        assert!(tree.decode(tree_nodes(&tree, &mut nodes), &mut next, 1, 3).unwrap());
         assert!(!next.overrun());
 
-        tree.configure(2, 1, 3).unwrap();
-        assert!(!tree.decode(&mut next, 0, 1).unwrap());
+        tree.configure(2, 1, 3, &mut nodes).unwrap();
+        assert!(!tree.decode(tree_nodes(&tree, &mut nodes), &mut next, 0, 1).unwrap());
         assert!(next.overrun());
     }
 
@@ -639,14 +671,21 @@ mod tests {
         let bytes = [0x20, 0x3f, 0xff, 0x56, 0xe3, 0x76, 0x01, 0x21, 0x11, 0xff];
         for (width, height) in [(1, 1), (2, 1), (3, 2), (7, 5)] {
             for length in 0..=bytes.len() {
-                let mut direct = TagTree::new(width, height).unwrap();
-                let mut stepped = TagTree::new(width, height).unwrap();
+                let mut direct_nodes = Vec::new();
+                let direct = TagTree::new(width, height, &mut direct_nodes).unwrap();
+                let mut stepped_nodes = Vec::new();
+                let stepped = TagTree::new(width, height, &mut stepped_nodes).unwrap();
                 let mut first = Bio::new(&bytes[..length]);
                 let mut second = Bio::new(&bytes[..length]);
                 for leaf in (0..width * height).rev() {
-                    let value = direct.decode_value(&mut first, leaf).unwrap();
+                    let value = direct
+                        .decode_value(tree_nodes(&direct, &mut direct_nodes), &mut first, leaf)
+                        .unwrap();
                     let mut threshold = 0;
-                    while !stepped.decode(&mut second, leaf, threshold).unwrap() {
+                    while !stepped
+                        .decode(tree_nodes(&stepped, &mut stepped_nodes), &mut second, leaf, threshold)
+                        .unwrap()
+                    {
                         threshold += 1;
                     }
                     assert_eq!(value + 1, threshold);
@@ -660,18 +699,34 @@ mod tests {
 
     #[test]
     fn odd_grids_share_intermediate_nodes_and_reject_invalid_leaves() {
-        let mut tree = TagTree::new(3, 2).unwrap();
-        assert_eq!(tree.nodes.len(), 9);
+        let mut nodes = Vec::new();
+        let tree = TagTree::new(3, 2, &mut nodes).unwrap();
+        assert_eq!(nodes.len(), 9);
         let mut bio = Bio::new(&[0b1110_0000]);
-        assert!(tree.decode(&mut bio, 5, 1).unwrap());
-        assert!(!tree.decode(&mut bio, 2, 1).unwrap());
+        assert!(tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 5, 1).unwrap());
+        assert!(!tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 2, 1).unwrap());
         assert_eq!(bio.bits_left, 4);
-        assert_eq!(tree.decode(&mut bio, 6, 1).unwrap_err().kind(), ErrorKind::Data);
+        assert_eq!(
+            tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 6, 1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Data
+        );
 
-        let mut empty = TagTree::new(0, 7).unwrap();
-        assert!(empty.nodes.is_empty());
-        assert_eq!(empty.decode(&mut bio, 0, 1).unwrap_err().kind(), ErrorKind::Data);
-        assert_eq!(TagTree::new(u32::MAX, u32::MAX).unwrap_err().kind(), ErrorKind::Limit);
+        let mut empty_nodes = Vec::new();
+        let empty = TagTree::new(0, 7, &mut empty_nodes).unwrap();
+        assert!(empty_nodes.is_empty());
+        assert_eq!(
+            empty
+                .decode(tree_nodes(&empty, &mut empty_nodes), &mut bio, 0, 1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Data
+        );
+        assert_eq!(
+            TagTree::node_count(u32::MAX, u32::MAX).unwrap_err().kind(),
+            ErrorKind::Limit
+        );
     }
 
     #[test]
@@ -694,10 +749,10 @@ mod tests {
         );
         let block = first_block(&tile);
         // A cut later contribution discards earlier chunks, as upstream OpenJPEG does.
-        assert!(block.chunks.is_empty());
+        assert!(first_block_chunks(&tile).is_empty());
         assert_eq!(block.real_num_segs, 1);
-        assert_eq!(block.segs[0].numpasses, 2);
-        assert_eq!(block.segs[0].real_num_passes, 1);
+        assert_eq!(first_block_segs(&tile)[0].numpasses, 2);
+        assert_eq!(first_block_segs(&tile)[0].real_num_passes, 1);
         assert!(block.corrupted);
         assert_eq!(diagnostics.entries().len(), 1);
 
@@ -708,10 +763,10 @@ mod tests {
         let mut tile = single_block(0);
         read_packets(&mut workspace, &mut tile, limited, &mut budget, &mut diagnostics).unwrap();
         let block = first_block(&tile);
-        assert_eq!(block.chunks.len(), 1);
-        assert_eq!(block.chunks[0], 1..3);
-        assert_eq!(block.segs[0].numpasses, 2);
-        assert_eq!(block.segs[0].real_num_passes, 1);
+        assert_eq!(first_block_chunks(&tile).len(), 1);
+        assert_eq!(first_block_chunks(&tile)[0], 1..3);
+        assert_eq!(first_block_segs(&tile)[0].numpasses, 2);
+        assert_eq!(first_block_segs(&tile)[0].real_num_passes, 1);
         assert!(!block.corrupted);
 
         let strict = PacketInput {
@@ -734,7 +789,7 @@ mod tests {
         )
         .unwrap();
         let block = first_block(&tile);
-        assert_eq!(block.chunks, [1..3, 4..6]);
+        assert_eq!(first_block_chunks(&tile), [1..3, 4..6]);
         assert!(!block.corrupted);
     }
 
@@ -753,9 +808,8 @@ mod tests {
             };
             read_packets(&mut workspace, &mut tile, packed, &mut budget, &mut diagnostics).unwrap();
             assert_eq!(ppm.len(), left);
-            let block = first_block(&tile);
-            assert_eq!(block.chunks.len(), 1);
-            assert_eq!(block.chunks[0], 0..2);
+            assert_eq!(first_block_chunks(&tile).len(), 1);
+            assert_eq!(first_block_chunks(&tile)[0], 0..2);
         }
 
         let mut tile = single_block(0);
@@ -764,7 +818,7 @@ mod tests {
             ..stream(&[0xaa, 0xbb], 1)
         };
         read_packets(&mut workspace, &mut tile, packed, &mut budget, &mut diagnostics).unwrap();
-        assert_eq!(first_block(&tile).chunks[0], 0..2);
+        assert_eq!(first_block_chunks(&tile)[0], 0..2);
     }
 
     #[test]
@@ -778,7 +832,7 @@ mod tests {
         framed.coding.csty = 6;
         framed.strict = true;
         read_packets(&mut workspace, &mut tile, framed, &mut budget, &mut diagnostics).unwrap();
-        assert_eq!(first_block(&tile).chunks[0], 9..11);
+        assert_eq!(first_block_chunks(&tile)[0], 9..11);
 
         let mut framed = stream(&input[..8], 1);
         framed.coding.csty = 6;

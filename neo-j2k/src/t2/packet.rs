@@ -5,14 +5,16 @@
 
 use crate::error::Diagnostics;
 use crate::mem::{CType, WorkBudget};
-use crate::tile::{CodeBlock, Resolution, Segment, Tile};
+use crate::tile::{CodeBlock, Resolution, Segment, Tile, TilePool, idx};
 use crate::{Error, ErrorKind};
+use core::ops::Range;
 
 use super::progression::Packet;
 use super::{Bio, PacketInput};
 
 const SOP: [u8; 4] = [0xff, 0x91, 0, 4];
 const EPH: [u8; 2] = [0xff, 0x92];
+
 const CARRY_SOP: u8 = 2;
 const CARRY_EPH: u8 = 4;
 const BYPASS: u8 = 1;
@@ -67,13 +69,16 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
         budget: &mut WorkBudget,
         diagnostics: &mut Diagnostics,
     ) -> Result<(), Error> {
-        let comp = &mut tile.comps[packet.comp];
-        let res = &mut comp.res[packet.res];
+        let comps = tile.comps.clone();
+        let pool = &mut tile.pool;
+        let comp = pool.comps[comps.start as usize + packet.comp].clone();
+        let res = pool.res[comp.res.start as usize + packet.res].clone();
+        let res = &res;
         let result = self
-            .read_header(res, packet, comp.cblksty, budget, diagnostics)
+            .read_header(pool, res, packet, comp.cblksty, budget, diagnostics)
             .and_then(|present| {
                 if present {
-                    self.read_data(res, packet, skip, budget, diagnostics)?;
+                    self.read_data(pool, res, packet, skip, budget, diagnostics)?;
                 }
                 Ok(())
             });
@@ -109,7 +114,8 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
 
     fn read_header(
         &mut self,
-        res: &mut Resolution,
+        pool: &mut TilePool,
+        res: &Resolution,
         packet: Packet,
         cblksty: u8,
         budget: &mut WorkBudget,
@@ -126,11 +132,11 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
         let mut bits = Bio::new(source);
         let present = bits.bit() != 0;
         if present {
-            read_pass_headers(res, packet, cblksty, &mut bits, budget)?;
+            read_pass_headers(pool, res, packet, cblksty, &mut bits, budget)?;
         }
         let aligned = bits.align();
         if (!aligned || bits.overrun()) && !self.strict {
-            self.drop_header(res, packet, source.len(), present);
+            self.drop_header(pool, res, packet, source.len(), present);
             return Ok(false);
         }
         if present && !aligned {
@@ -143,7 +149,7 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
                 if self.strict {
                     return Err(bad_packet(MISSING_EPH));
                 }
-                self.drop_header(res, packet, source.len(), present);
+                self.drop_header(pool, res, packet, source.len(), present);
                 return Ok(false);
             }
             if !rest.starts_with(&EPH) {
@@ -169,10 +175,11 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
         }
     }
 
-    fn drop_header(&mut self, res: &mut Resolution, packet: Packet, length: usize, present: bool) {
+    fn drop_header(&mut self, pool: &mut TilePool, res: &Resolution, packet: Packet, length: usize, present: bool) {
         if present {
-            for band in res.bands.iter_mut().filter(|band| !band.empty()) {
-                for block in &mut band.precincts[packet.precinct].cblks {
+            for band in pool.bands[idx(res.bands.clone())].iter().filter(|band| !band.empty()) {
+                let precinct = &pool.precincts[band.precincts.start as usize + packet.precinct];
+                for block in &mut pool.cblks[idx(precinct.cblks.clone())] {
                     if block.numnewpasses != 0 {
                         block.corrupted = true;
                         block.numnewpasses = 0;
@@ -186,7 +193,8 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
 
     fn read_data(
         &mut self,
-        res: &mut Resolution,
+        pool: &mut TilePool,
+        res: &Resolution,
         packet: Packet,
         skip: bool,
         budget: &mut WorkBudget,
@@ -194,27 +202,30 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
     ) -> Result<(), Error> {
         let max_length = self.data.len() - self.pos;
         let mut partial = false;
-        for (band_index, band) in res.bands.iter_mut().enumerate() {
+        for (band_index, band) in pool.bands[idx(res.bands.clone())].iter().enumerate() {
             if band.empty() {
                 continue;
             }
-            for (block_index, block) in band.precincts[packet.precinct].cblks.iter_mut().enumerate() {
+            let precincts = band.precincts.clone();
+            let precinct = &mut pool.precincts[precincts.start as usize + packet.precinct];
+            let cblks = precinct.cblks.clone();
+            for (block_index, block) in pool.cblks[idx(cblks)].iter_mut().enumerate() {
                 if block.numnewpasses == 0 {
                     continue;
                 }
-                let segment = first_new_segment(block);
+                let segment = first_new_segment(block, &pool.segs);
                 if partial || (!skip && block.corrupted) {
-                    skip_passes(block, segment);
+                    skip_passes(block, &mut pool.segs, segment);
                     if !skip {
                         // Match upstream OpenJPEG's reconstruction after a cut packet contribution.
-                        block.chunks.clear();
+                        block.numchunks = 0;
                         block.corrupted = true;
                     }
                     continue;
                 }
                 let mut at = segment;
                 loop {
-                    let newlen = block.segs[at].newlen;
+                    let newlen = pool.segs[block.segs.start as usize + at].newlen;
                     let len = usize::try_from(newlen).expect("byte count fits usize");
                     if len > self.data.len() - self.pos {
                         if self.strict || !self.cut_warned {
@@ -236,20 +247,23 @@ impl<'data, 'cursor, 'ppm> Reader<'data, 'cursor, 'ppm> {
                         partial = true;
                         if !skip {
                             // Upstream discards earlier layers of this code-block as well.
-                            block.chunks.clear();
-                            block.real_num_segs = block.numsegs - u32::from(block.segs[at].numpasses == 0);
+                            block.numchunks = 0;
+                            block.real_num_segs =
+                                block.numsegs - u32::from(pool.segs[block.segs.start as usize + at].numpasses == 0);
                             block.corrupted = true;
                         }
-                        skip_passes(block, at);
+                        skip_passes(block, &mut pool.segs, at);
                         break;
                     }
                     let end = self.pos + len;
                     if !skip {
-                        grow_chunks(block, budget)?;
-                        block.chunks.push(self.pos..end);
+                        grow_chunks(block, &mut pool.chunks, budget)?;
+                        let at_chunk = block.chunks.start as usize + block.numchunks as usize;
+                        pool.chunks[at_chunk] = self.pos..end;
+                        block.numchunks += 1;
                     }
                     self.pos = end;
-                    let seg = &mut block.segs[at];
+                    let seg = &mut pool.segs[block.segs.start as usize + at];
                     seg.numpasses += seg.numnewpasses;
                     block.numnewpasses -= seg.numnewpasses;
                     if !skip {
@@ -279,19 +293,27 @@ fn bad_packet(message: impl Into<String>) -> Error {
 }
 
 fn read_pass_headers(
-    res: &mut Resolution,
+    pool: &mut TilePool,
+    res: &Resolution,
     packet: Packet,
     cblksty: u8,
     bio: &mut Bio<'_>,
     budget: &mut WorkBudget,
 ) -> Result<(), Error> {
-    for band in res.bands.iter_mut().filter(|band| !band.empty()) {
-        let precinct = &mut band.precincts[packet.precinct];
-        for (index, block) in (0..).zip(&mut precinct.cblks) {
+    for band in pool.bands[idx(res.bands.clone())].iter().filter(|band| !band.empty()) {
+        let band_numbps = band.numbps;
+        let precincts = band.precincts.clone();
+        let precinct = &mut pool.precincts[precincts.start as usize + packet.precinct];
+        let cblks = precinct.cblks.clone();
+        let incl_nodes = precinct.incl.nodes.clone();
+        let imsb_nodes = precinct.imsb.nodes.clone();
+        for (index, block) in (0..).zip(&mut pool.cblks[idx(cblks)]) {
             let first = block.numsegs == 0;
             let included = if first {
                 let threshold = i32::try_from(packet.layer + 1).expect("layer count fits i32");
-                precinct.incl.decode(bio, index, threshold)?
+                precinct
+                    .incl
+                    .decode(&mut pool.nodes[idx(incl_nodes.clone())], bio, index, threshold)?
             } else {
                 bio.bit() != 0
             };
@@ -300,21 +322,25 @@ fn read_pass_headers(
                 continue;
             }
             if first {
-                let missing = precinct.imsb.decode_value(bio, index)?;
-                block.numbps = (band.numbps - missing).cast_unsigned();
+                let missing = precinct
+                    .imsb
+                    .decode_value(&mut pool.nodes[idx(imsb_nodes.clone())], bio, index)?;
+                block.numbps = (band_numbps - missing).cast_unsigned();
                 block.numlenbits = 3;
             }
             block.numnewpasses = bio.num_passes();
             block.numlenbits = block.numlenbits.wrapping_add(bio.comma_code());
             let mut at = if first { 0 } else { used_segments(block) - 1 };
-            if first || block.segs[at].numpasses == block.segs[at].maxpasses {
+            let base = block.segs.start as usize;
+            if first || pool.segs[base + at].numpasses == pool.segs[base + at].maxpasses {
                 at += usize::from(!first);
-                init_segment(block, at, cblksty, budget)?;
+                init_segment(block, at, cblksty, &mut pool.segs, budget)?;
             }
 
             let mut passes = block.numnewpasses;
             loop {
-                let seg = &mut block.segs[at];
+                let base = block.segs.start as usize;
+                let seg = &mut pool.segs[base + at];
                 seg.numnewpasses = passes.min(seg.maxpasses - seg.numpasses);
                 let width = block
                     .numlenbits
@@ -330,7 +356,7 @@ fn read_pass_headers(
                     break;
                 }
                 at += 1;
-                init_segment(block, at, cblksty, budget)?;
+                init_segment(block, at, cblksty, &mut pool.segs, budget)?;
             }
         }
     }
@@ -341,14 +367,15 @@ fn used_segments(block: &CodeBlock) -> usize {
     usize::try_from(block.numsegs).expect("segment count fits usize")
 }
 
-fn first_new_segment(block: &mut CodeBlock) -> usize {
+fn first_new_segment(block: &mut CodeBlock, segs: &[Segment]) -> usize {
     let count = used_segments(block);
     if count == 0 {
         block.numsegs = 1;
         return 0;
     }
     let last = count - 1;
-    if block.segs[last].numpasses == block.segs[last].maxpasses {
+    let base = block.segs.start as usize;
+    if segs[base + last].numpasses == segs[base + last].maxpasses {
         block.numsegs += 1;
         count
     } else {
@@ -356,9 +383,10 @@ fn first_new_segment(block: &mut CodeBlock) -> usize {
     }
 }
 
-fn skip_passes(block: &mut CodeBlock, mut at: usize) {
+fn skip_passes(block: &mut CodeBlock, segs: &mut [Segment], mut at: usize) {
+    let base = block.segs.start as usize;
     loop {
-        let seg = &mut block.segs[at];
+        let seg = &mut segs[base + at];
         seg.numpasses += seg.numnewpasses;
         block.numnewpasses -= seg.numnewpasses;
         if block.numnewpasses == 0 {
@@ -378,24 +406,39 @@ fn next_capacity(len: usize, description: &'static str) -> Result<usize, Error> 
     }
 }
 
-fn init_segment(block: &mut CodeBlock, at: usize, cblksty: u8, budget: &mut WorkBudget) -> Result<(), Error> {
-    if at >= block.segs.len() {
-        const MESSAGE: &str = "";
-        let old = block.segs.len();
+/// Grow the block's segment capacity in the pool. The block's segments move to the pool's
+/// tail, like a per-block `Vec` reallocation, leaving the old slots dead.
+fn init_segment(
+    block: &mut CodeBlock,
+    at: usize,
+    cblksty: u8,
+    segs: &mut Vec<Segment>,
+    budget: &mut WorkBudget,
+) -> Result<(), Error> {
+    const MESSAGE: &str = "";
+    let len = block.segs.len();
+    if at >= len {
+        let old = len;
         let new = next_capacity(old, MESSAGE)?;
         budget.array(CType::Segment, new)?;
-        block
-            .segs
-            .try_reserve_exact(new - old)
+        let start = block.segs.start as usize;
+        let tail = segs.len();
+        segs.try_reserve_exact(new)
             .map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
-        block.segs.resize(new, Segment::default());
+        segs.resize(tail + new, Segment::default());
+        segs.copy_within(start..start + old, tail);
+        let tail = u32::try_from(tail).map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
+        let end =
+            u32::try_from(tail as usize + new).map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
+        block.segs = tail..end;
     }
+    let base = block.segs.start as usize;
     let maxpasses = if cblksty & TERMINATE_ALL != 0 {
         1
     } else if cblksty & BYPASS != 0 {
         if at == 0 {
             10
-        } else if matches!(block.segs[at - 1].maxpasses, 1 | 10) {
+        } else if matches!(segs[base + at - 1].maxpasses, 1 | 10) {
             2
         } else {
             1
@@ -403,23 +446,35 @@ fn init_segment(block: &mut CodeBlock, at: usize, cblksty: u8, budget: &mut Work
     } else {
         109
     };
-    block.segs[at] = Segment {
+    segs[base + at] = Segment {
         maxpasses,
         ..Segment::default()
     };
     Ok(())
 }
 
-fn grow_chunks(block: &mut CodeBlock, budget: &mut WorkBudget) -> Result<(), Error> {
+/// Reserve chunk slots for the block in the pool, moving its live chunks to the pool's tail
+/// when its range is too small, like a per-block `Vec` reallocation.
+fn grow_chunks(block: &mut CodeBlock, chunks: &mut Vec<Range<usize>>, budget: &mut WorkBudget) -> Result<(), Error> {
     const MESSAGE: &str = "cannot allocate opj_tcd_seg_data_chunk_t* array";
-    let len = block.chunks.len();
+    let len = block.numchunks as usize;
     if len == 0 || (len >= 4 && len.is_power_of_two()) {
         let capacity = next_capacity(len, MESSAGE)?;
         budget.array(CType::Chunk, capacity)?;
-        block
-            .chunks
-            .try_reserve_exact(capacity - len)
-            .map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
+        if capacity > block.chunks.len() {
+            let start = block.chunks.start as usize;
+            let tail = chunks.len();
+            chunks
+                .try_reserve_exact(capacity)
+                .map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
+            chunks.resize(tail + capacity, 0..0);
+            let (head, tail_slice) = chunks.split_at_mut(tail);
+            tail_slice[..len].clone_from_slice(&head[start..start + len]);
+            let tail = u32::try_from(tail).map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
+            let end = u32::try_from(tail as usize + capacity)
+                .map_err(|_| Error::static_message(ErrorKind::NoMemory, MESSAGE))?;
+            block.chunks = tail..end;
+        }
     }
     Ok(())
 }

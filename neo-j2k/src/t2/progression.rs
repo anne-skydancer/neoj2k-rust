@@ -127,19 +127,20 @@ impl Grid {
     }
 
     pub(super) fn configure(&mut self, tile: &Tile, spatial: bool, budget: &mut WorkBudget) -> Result<(), Error> {
+        let pool = &tile.pool;
         budget.charge(
-            PI_COMP.0.checked_mul(tile.comps.len()).ok_or_else(no_memory)?,
+            PI_COMP.0.checked_mul(tile.comps().len()).ok_or_else(no_memory)?,
             PI_COMP.1,
         )?;
         self.rect = tile.rect;
-        self.active = tile.comps.len();
+        self.active = tile.comps().len();
         self.max_res = 0;
         self.max_prec = 0;
         self.step = (0, 0);
         // Keep the inactive component slots and their nested allocations for the next tile.
         grow(&mut self.components, self.active)?;
-        for (comp, component) in tile.comps.iter().zip(&mut self.components) {
-            let count = comp.res.len();
+        for (comp, component) in tile.comps().iter().zip(&mut self.components) {
+            let count = (comp.res.end - comp.res.start) as usize;
             budget.charge(
                 PI_RESOLUTION.0.checked_mul(count).ok_or_else(no_memory)?,
                 PI_RESOLUTION.1,
@@ -149,7 +150,11 @@ impl Grid {
             component.step = (0, 0);
             grow(&mut component.resolutions, count)?;
             component.resolutions.truncate(count);
-            for (index, (res, resolution)) in comp.res.iter().zip(&mut component.resolutions).enumerate() {
+            for (index, (res, resolution)) in pool.res[crate::tile::idx(comp.res.clone())]
+                .iter()
+                .zip(&mut component.resolutions)
+                .enumerate()
+            {
                 *resolution = Resolution {
                     pdx: res.pdx,
                     pdy: res.pdy,

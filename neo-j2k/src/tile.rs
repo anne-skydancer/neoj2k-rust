@@ -25,11 +25,45 @@ pub(crate) struct Segment {
     pub(crate) newlen: u32,
 }
 
-#[derive(Debug, Default)]
+/// One node of a packet tag tree. The trees of every precinct share the tile pool's `nodes`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TagNode {
+    pub(crate) value: i32,
+    pub(crate) low: i32,
+}
+
+impl TagNode {
+    // OpenJPEG's sentinel also bounds how far an unterminated tag code is read.
+    pub(crate) const MAX_VALUE: i32 = 999;
+    pub(crate) const UNSET: Self = Self {
+        value: Self::MAX_VALUE,
+        low: 0,
+    };
+
+    pub(crate) fn decode(&mut self, bio: &mut crate::t2::Bio<'_>, inherited_low: i32, threshold: i32) -> i32 {
+        let mut low = inherited_low.max(self.low);
+        while low < threshold && low < self.value {
+            if bio.bit() != 0 {
+                self.value = low;
+                break;
+            }
+            low += 1;
+        }
+        self.low = low;
+        low
+    }
+}
+
+/// A code-block's variable-length storage lives in the tile pool's `segs`/`chunks`; the block
+/// keeps the ranges. `segs` covers the reserved capacity (its length is the segment capacity,
+/// as the old per-block `Vec` had `len == capacity`), `chunks` the reserved chunk slots with
+/// `numchunks` live ones.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct CodeBlock {
     pub(crate) rect: Rect,
-    pub(crate) segs: Vec<Segment>,
-    pub(crate) chunks: Vec<Range<usize>>,
+    pub(crate) segs: Range<u32>,
+    pub(crate) chunks: Range<u32>,
+    pub(crate) numchunks: u32,
     pub(crate) numbps: u32,
     pub(crate) numlenbits: u32,
     pub(crate) numsegs: u32,
@@ -39,9 +73,10 @@ pub(crate) struct CodeBlock {
 }
 
 impl CodeBlock {
-    fn reset(&mut self, rect: Rect) {
-        self.segs.clear();
-        self.chunks.clear();
+    pub(crate) fn reset(&mut self, rect: Rect) {
+        self.segs = 0..0;
+        self.chunks = 0..0;
+        self.numchunks = 0;
         self.rect = rect;
         self.numbps = 0;
         self.numlenbits = 0;
@@ -50,25 +85,38 @@ impl CodeBlock {
         self.numnewpasses = 0;
         self.corrupted = false;
     }
+
+    /// The live codeword segments of this block, in the pool's `segs`.
+    #[cfg(test)]
+    pub(crate) fn segments<'a>(&self, segs: &'a [Segment]) -> &'a [Segment] {
+        let start = self.segs.start as usize;
+        &segs[start..start + self.real_num_segs as usize]
+    }
+
+    /// The live chunk ranges of this block, in the pool's `chunks`.
+    pub(crate) fn chunk_ranges<'a>(&self, chunks: &'a [Range<usize>]) -> &'a [Range<usize>] {
+        let start = self.chunks.start as usize;
+        &chunks[start..start + self.numchunks as usize]
+    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Precinct {
     pub(crate) rect: Rect,
     pub(crate) cw: u32,
     pub(crate) ch: u32,
-    pub(crate) cblks: Vec<CodeBlock>,
+    pub(crate) cblks: Range<u32>,
     pub(crate) incl: TagTree,
     pub(crate) imsb: TagTree,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Band {
     pub(crate) rect: Rect,
     pub(crate) bandno: u32,
     pub(crate) numbps: i32,
     pub(crate) stepsize: f32,
-    pub(crate) precincts: Vec<Precinct>,
+    pub(crate) precincts: Range<u32>,
 }
 
 impl Band {
@@ -87,17 +135,17 @@ impl Band {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Resolution {
     pub(crate) rect: Rect,
     pub(crate) pw: u32,
     pub(crate) ph: u32,
     pub(crate) pdx: u32,
     pub(crate) pdy: u32,
-    pub(crate) bands: Vec<Band>,
+    pub(crate) bands: Range<u32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TileComp {
     pub(crate) dx: u32,
     pub(crate) dy: u32,
@@ -106,23 +154,63 @@ pub(crate) struct TileComp {
     pub(crate) minimum_num_resolutions: u32,
     pub(crate) reversible: bool,
     pub(crate) roishift: u8,
-    pub(crate) res: Vec<Resolution>,
-    pub(crate) samples: Vec<i32>,
+    pub(crate) res: Range<u32>,
+    /// The component's sample plane as a range of `i32` units in the pool's `samples`.
+    pub(crate) samples: Range<usize>,
 }
 
 impl TileComp {
-    pub(crate) fn selected_resolution(&self) -> Rect {
-        self.res[self.minimum_num_resolutions as usize - 1].rect
+    /// The rect of this component's finest selected resolution, in the pool's `res`.
+    pub(crate) fn selected_resolution(&self, res: &[Resolution]) -> Rect {
+        res[self.res.start as usize + self.minimum_num_resolutions as usize - 1].rect
+    }
+}
+
+/// The per-type storage pools of one tile. Every nested per-resolution/per-band/per-precinct/
+/// per-code-block `Vec` of the old layout is one of these arrays, so a fresh decode allocates
+/// one buffer per type instead of one per struct. Parent structs address their children with
+/// ranges into the matching pool.
+#[derive(Debug, Default)]
+pub(crate) struct TilePool {
+    pub(crate) comps: Vec<TileComp>,
+    pub(crate) res: Vec<Resolution>,
+    pub(crate) bands: Vec<Band>,
+    pub(crate) precincts: Vec<Precinct>,
+    pub(crate) cblks: Vec<CodeBlock>,
+    pub(crate) nodes: Vec<TagNode>,
+    pub(crate) segs: Vec<Segment>,
+    pub(crate) chunks: Vec<Range<usize>>,
+    pub(crate) samples: Vec<i32>,
+}
+
+impl TilePool {
+    /// Drop every element but keep the reserved capacity for the next decode.
+    pub(crate) fn clear(&mut self) {
+        self.comps.clear();
+        self.res.clear();
+        self.bands.clear();
+        self.precincts.clear();
+        self.cblks.clear();
+        self.nodes.clear();
+        self.segs.clear();
+        self.chunks.clear();
+        self.samples.clear();
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Tile {
     pub(crate) rect: Rect,
-    pub(crate) comps: Vec<TileComp>,
+    pub(crate) pool: TilePool,
+    /// The tile's components in the pool's `comps`.
+    pub(crate) comps: Range<u32>,
 }
 
 impl Tile {
+    pub(crate) fn comps(&self) -> &[TileComp] {
+        &self.pool.comps[idx(self.comps.clone())]
+    }
+
     pub(crate) fn configure(
         &mut self,
         main: &MainHeader,
@@ -143,14 +231,57 @@ impl Tile {
         }
         self.rect = bounds;
         budget.array(CType::TileComp, main.comps.len())?;
-        resize(&mut self.comps, main.comps.len())?;
-        for (index, ((component, &sampling), settings)) in
-            self.comps.iter_mut().zip(&main.comps).zip(params).enumerate()
-        {
-            configure_component(component, sampling, bounds, settings, reduce, index, budget)?;
+        let pool = &mut self.pool;
+        pool.clear();
+        self.comps = append(&mut pool.comps, main.comps.len())?;
+        let comps = self.comps.clone();
+        for (index, (&sampling, settings)) in main.comps.iter().zip(params).enumerate() {
+            let context = CompContext {
+                sampling,
+                bounds,
+                params: settings,
+            };
+            configure_component(pool, comps.clone(), index, &context, reduce, budget)?;
         }
+        // Reserve each code-block's initial segment and chunk capacity (four slots, as the
+        // per-block Vecs started with) in one allocation, so packet reading rarely grows the
+        // pools. Huge block grids keep amortized growth instead of one large up-front reserve.
+        let initial = (4 * pool.cblks.len()).min(1 << 16);
+        pool.segs.try_reserve(initial).map_err(|_| no_memory())?;
+        pool.chunks.try_reserve(initial).map_err(|_| no_memory())?;
         Ok(())
     }
+}
+
+/// Append `count` default elements to a pool array and return their range.
+pub(crate) fn append<T: Default>(storage: &mut Vec<T>, count: usize) -> Result<Range<u32>, Error> {
+    let start = storage.len();
+    if count != 0 {
+        // Grow amortized: the pools are filled item by item, and a fresh decode should
+        // reserve each pool a small number of times, not once per struct.
+        storage.try_reserve(count).map_err(|_| no_memory())?;
+        storage.resize_with(start + count, T::default);
+    }
+    let end = start + count;
+    let start = u32::try_from(start).map_err(|_| no_memory())?;
+    let end = u32::try_from(end).map_err(|_| no_memory())?;
+    Ok(start..end)
+}
+
+/// Append `count` zeroed samples to the sample pool and return their range (in `i32` units).
+pub(crate) fn append_samples(storage: &mut Vec<i32>, count: usize) -> Result<Range<usize>, Error> {
+    let start = storage.len();
+    if count != 0 {
+        storage.try_reserve(count).map_err(|_| no_memory())?;
+        storage.resize(start + count, 0);
+    }
+    let end = start + count;
+    Ok(start..end)
+}
+
+/// A `Range<u32>` pool range as a slice index.
+pub(crate) fn idx(range: Range<u32>) -> Range<usize> {
+    range.start as usize..range.end as usize
 }
 
 pub(crate) fn too_few_resolutions(index: usize, reduce: u32, resolutions: u32) -> Error {
@@ -163,35 +294,55 @@ pub(crate) fn too_few_resolutions(index: usize, reduce: u32, resolutions: u32) -
     )
 }
 
-fn configure_component(
-    component: &mut TileComp,
+/// Per-component header inputs of `configure_component`.
+struct CompContext<'a> {
     sampling: SizComponent,
     bounds: Rect,
-    params: &TileComponentParams<'_>,
-    reduce: u32,
+    params: &'a TileComponentParams<'a>,
+}
+
+fn configure_component(
+    pool: &mut TilePool,
+    comps: Range<u32>,
     index: usize,
+    context: &CompContext<'_>,
+    reduce: u32,
     budget: &mut WorkBudget,
 ) -> Result<(), Error> {
+    let CompContext {
+        sampling,
+        bounds,
+        params,
+    } = *context;
     let count = u32::from(params.style.numresolutions);
     if count <= reduce {
         return Err(too_few_resolutions(index, reduce, count));
     }
-    component.dx = u32::from(sampling.dx);
-    component.dy = u32::from(sampling.dy);
-    component.rect = geometry::component_rect(bounds, sampling);
-    component.cblksty = params.style.cblksty;
-    component.minimum_num_resolutions = count - reduce;
-    component.reversible = params.style.qmfbid == 1;
-    component.roishift = params.roishift;
+    let comp = comps.start as usize + index;
+    pool.comps[comp].dx = u32::from(sampling.dx);
+    pool.comps[comp].dy = u32::from(sampling.dy);
+    pool.comps[comp].rect = geometry::component_rect(bounds, sampling);
+    pool.comps[comp].cblksty = params.style.cblksty;
+    pool.comps[comp].minimum_num_resolutions = count - reduce;
+    pool.comps[comp].reversible = params.style.qmfbid == 1;
+    pool.comps[comp].roishift = params.roishift;
+    pool.comps[comp].samples = 0..0;
     budget.array(CType::Resolution, count as usize)?;
-    resize(&mut component.res, count as usize)?;
-    let context = ResContext {
-        component: component.rect,
+    let res = append(&mut pool.res, count as usize)?;
+    pool.comps[comp].res = res.clone();
+    let res_context = ResContext {
+        component: pool.comps[comp].rect,
         precision: u32::from(sampling.prec),
         params,
     };
-    for (resno, resolution) in (0..count).zip(&mut component.res) {
-        context.configure_resolution(resolution, resno, count - 1 - resno, budget)?;
+    for resno in 0..count {
+        res_context.configure_resolution(
+            pool,
+            res.start as usize + resno as usize,
+            resno,
+            count - 1 - resno,
+            budget,
+        )?;
     }
     Ok(())
 }
@@ -205,7 +356,8 @@ struct ResContext<'a> {
 impl ResContext<'_> {
     fn configure_resolution(
         &self,
-        resolution: &mut Resolution,
+        pool: &mut TilePool,
+        res_index: usize,
         resno: u32,
         down: u32,
         budget: &mut WorkBudget,
@@ -222,21 +374,23 @@ impl ResContext<'_> {
             OPJ_PRECINCT_BYTES,
             "Size of tile data exceeds system limits\n",
         )?;
-        resolution.rect = rect;
-        resolution.pdx = px;
-        resolution.pdy = py;
-        resolution.pw = gx.count();
-        resolution.ph = gy.count();
+        pool.res[res_index].rect = rect;
+        pool.res[res_index].pdx = px;
+        pool.res[res_index].pdy = py;
+        pool.res[res_index].pw = gx.count();
+        pool.res[res_index].ph = gy.count();
 
         let base = resno == 0;
-        let band_count = if base { 1 } else { 3 };
+        let band_count = if base { 1_u32 } else { 3 };
         let precinct_grid = if base { [gx, gy] } else { [gx.halve(), gy.halve()] };
         let block_exp = [
             u32::from(self.params.style.cblkw).min(precinct_grid[0].exp),
             u32::from(self.params.style.cblkh).min(precinct_grid[1].exp),
         ];
-        resize(&mut resolution.bands, band_count)?;
-        for (index, band) in (0_u32..).zip(&mut resolution.bands) {
+        let bands = append(&mut pool.bands, band_count as usize)?;
+        pool.res[res_index].bands = bands.clone();
+        for index in 0..band_count {
+            let band_index = bands.start as usize + index as usize;
             let bandno = if base { 0 } else { index + 1 };
             let bounds = band_bounds(self.component, down, bandno);
             let step_index = if base { 0 } else { 3 * resno - 2 + index };
@@ -246,15 +400,18 @@ impl ResContext<'_> {
             } else {
                 0
             };
-            band.rect = bounds;
-            band.bandno = bandno;
-            band.numbps = exponent.cast_signed() + i32::from(self.params.quant.numgbits) - 1;
-            band.stepsize = step_size(self.precision + gain, exponent, mantissa);
+            pool.bands[band_index].rect = bounds;
+            pool.bands[band_index].bandno = bandno;
+            pool.bands[band_index].numbps = exponent.cast_signed() + i32::from(self.params.quant.numgbits) - 1;
+            pool.bands[band_index].stepsize = step_size(self.precision + gain, exponent, mantissa);
             budget.array(CType::Precinct, count)?;
-            resize(&mut band.precincts, count)?;
-            for (cell, precinct) in grid_cells(precinct_grid, gx.count(), gy.count()).zip(&mut band.precincts) {
+            let precincts = append(&mut pool.precincts, count)?;
+            pool.bands[band_index].precincts = precincts.clone();
+            for (cell, precinct_index) in
+                grid_cells(precinct_grid, gx.count(), gy.count()).zip(precincts.start as usize..)
+            {
                 let bounds = cell.clipped_to(bounds);
-                configure_precinct(precinct, bounds, block_exp, budget)?;
+                configure_precinct(pool, precinct_index, bounds, block_exp, budget)?;
             }
         }
         Ok(())
@@ -262,7 +419,8 @@ impl ResContext<'_> {
 }
 
 fn configure_precinct(
-    precinct: &mut Precinct,
+    pool: &mut TilePool,
+    precinct_index: usize,
     bounds: Rect,
     block_exp: [u32; 2],
     budget: &mut WorkBudget,
@@ -277,18 +435,22 @@ fn configure_precinct(
         OPJ_BLOCK_BYTES,
         "Size of code block data exceeds system limits\n",
     )?;
-    precinct.rect = bounds;
-    precinct.cw = cw;
-    precinct.ch = ch;
     let nodes = TagTree::node_count(cw, ch)?;
-    budget.array(CType::TagNode, nodes)?;
-    precinct.incl.configure(cw, ch, nodes)?;
-    budget.array(CType::TagNode, nodes)?;
-    precinct.imsb.configure(cw, ch, nodes)?;
+    {
+        let precinct = &mut pool.precincts[precinct_index];
+        precinct.rect = bounds;
+        precinct.cw = cw;
+        precinct.ch = ch;
+        budget.array(CType::TagNode, nodes)?;
+        precinct.incl.configure(cw, ch, nodes, &mut pool.nodes)?;
+        budget.array(CType::TagNode, nodes)?;
+        precinct.imsb.configure(cw, ch, nodes, &mut pool.nodes)?;
+    }
 
     budget.array(CType::CodeBlock, count)?;
-    resize(&mut precinct.cblks, count)?;
-    for (cell, block) in grid_cells([gx, gy], cw, ch).zip(&mut precinct.cblks) {
+    let cblks = append(&mut pool.cblks, count)?;
+    pool.precincts[precinct_index].cblks = cblks.clone();
+    for (cell, block) in grid_cells([gx, gy], cw, ch).zip(&mut pool.cblks[idx(cblks)]) {
         block.reset(cell.clipped_to(bounds));
     }
     Ok(())
