@@ -438,14 +438,14 @@ impl<T: Clone + Default, const N: usize> core::ops::IndexMut<Range<usize>> for P
     }
 }
 
-pub(crate) type CompPool = PoolVec<TileComp, 8>;
-pub(crate) type ResPool = PoolVec<Resolution, 32>;
-pub(crate) type BandPool = PoolVec<Band, 64>;
-pub(crate) type PrecinctPool = PoolVec<Precinct, 64>;
-pub(crate) type CblkPool = PoolVec<CodeBlock, 64>;
-pub(crate) type NodePool = PoolVec<TagNode, 128>;
-pub(crate) type SegPool = PoolVec<Segment, 256>;
-pub(crate) type ChunkPool = PoolVec<Range<usize>, 256>;
+pub(crate) type CompPool = PoolVec<TileComp, 4>;
+pub(crate) type ResPool = PoolVec<Resolution, 24>;
+pub(crate) type BandPool = PoolVec<Band, 48>;
+pub(crate) type PrecinctPool = PoolVec<Precinct, 48>;
+pub(crate) type CblkPool = PoolVec<CodeBlock, 48>;
+pub(crate) type NodePool = PoolVec<TagNode, 96>;
+pub(crate) type SegPool = PoolVec<Segment, 96>;
+pub(crate) type ChunkPool = PoolVec<Range<usize>, 96>;
 pub(crate) type SamplePool = PoolVec<i32, 64>;
 /// One decoded image component's plane: inline up to 16x16 so small decodes never allocate.
 pub(crate) type PlanePool = PoolVec<i32, 256>;
