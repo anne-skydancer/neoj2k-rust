@@ -82,11 +82,13 @@ impl WorkBudget {
         self.high_water
     }
 
+    #[inline]
     pub(crate) fn array(&mut self, kind: CType, count: usize) -> Result<(), Error> {
         let size = kind.csize().checked_mul(count).ok_or_else(limit)?;
         self.charge(size, kind.calign().max(16))
     }
 
+    #[inline]
     pub(crate) fn charge(&mut self, size: usize, alignment: usize) -> Result<(), Error> {
         if size == 0 {
             return Ok(());
@@ -94,6 +96,35 @@ impl WorkBudget {
         if !alignment.is_power_of_two() || alignment > 64 || size > usize::MAX / 2 {
             return Err(limit());
         }
+        // Fast path: the charge fits in the current block. `cursor.offset` never exceeds its
+        // block's size, and every block is at most `usize::MAX / 2 + HEADER + 64` bytes (the
+        // entry check bounds `size`), so `offset + alignment - 1` cannot overflow and the
+        // plain add below is exact. `end` keeps its checked add to preserve the overflow error.
+        if let Some(index) = self.cursor.block {
+            let start = (self.cursor.offset + alignment - 1) & !(alignment - 1);
+            let end = start.checked_add(size).ok_or_else(limit)?;
+            if end <= self.blocks[index] {
+                self.cursor.offset = end;
+                self.high_water = self.high_water.max(self.cursor.preceding + end as u64);
+                return Ok(());
+            }
+            if index + 1 < self.blocks.len() {
+                self.enter(index + 1, self.cursor.preceding + self.blocks[index] as u64);
+            } else {
+                self.new_block(size, alignment)?;
+            }
+            return self.charge_tail(size, alignment);
+        }
+        if !self.blocks.is_empty() {
+            self.enter(0, 0);
+            return self.charge_tail(size, alignment);
+        }
+        self.new_block(size, alignment)?;
+        self.charge_tail(size, alignment)
+    }
+
+    /// The slow path of `charge`, split out so the common same-block case stays a straight line.
+    fn charge_tail(&mut self, size: usize, alignment: usize) -> Result<(), Error> {
         loop {
             if let Some(index) = self.cursor.block {
                 let start = self.cursor.offset.checked_add(alignment - 1).ok_or_else(limit)? & !(alignment - 1);
@@ -111,25 +142,31 @@ impl WorkBudget {
                 self.enter(0, 0);
                 continue;
             }
-
-            let minimum = size.checked_add(HEADER + alignment).ok_or_else(limit)?;
-            let block_size = minimum.max(self.next_block);
-            if minimum <= self.next_block {
-                self.next_block = (self.next_block * 2).min(LARGEST);
-            }
-            let reserved = self.reserved.checked_add(block_size as u64).ok_or_else(limit)?;
-            if self.maximum != 0 && reserved > self.maximum {
-                return Err(limit());
-            }
-            self.blocks
-                .try_reserve(1)
-                .map_err(|_| Error::static_message(ErrorKind::NoMemory, "Not enough memory to decode\n"))?;
-            self.blocks.push(block_size);
-            self.enter(self.blocks.len() - 1, self.reserved);
-            self.reserved = reserved;
+            self.new_block(size, alignment)?;
         }
     }
 
+    #[inline]
+    fn new_block(&mut self, size: usize, alignment: usize) -> Result<(), Error> {
+        let minimum = size.checked_add(HEADER + alignment).ok_or_else(limit)?;
+        let block_size = minimum.max(self.next_block);
+        if minimum <= self.next_block {
+            self.next_block = (self.next_block * 2).min(LARGEST);
+        }
+        let reserved = self.reserved.checked_add(block_size as u64).ok_or_else(limit)?;
+        if self.maximum != 0 && reserved > self.maximum {
+            return Err(limit());
+        }
+        self.blocks
+            .try_reserve(1)
+            .map_err(|_| Error::static_message(ErrorKind::NoMemory, "Not enough memory to decode\n"))?;
+        self.blocks.push(block_size);
+        self.enter(self.blocks.len() - 1, self.reserved);
+        self.reserved = reserved;
+        Ok(())
+    }
+
+    #[inline]
     fn enter(&mut self, index: usize, preceding: u64) {
         self.cursor = Mark {
             block: Some(index),
