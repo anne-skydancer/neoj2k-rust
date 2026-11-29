@@ -696,7 +696,7 @@ fn expand_palette(
         }
         result.push(DecodedComponent {
             info,
-            samples,
+            samples: crate::tile::PoolVec::from_vec(samples),
             resolution: source.resolution,
             alpha: source.alpha,
         });
@@ -914,7 +914,7 @@ mod tests {
                 precision: 8,
                 ..ComponentInfo::default()
             },
-            samples: samples.to_vec(),
+            samples: crate::tile::PoolVec::from_vec(samples.to_vec()),
             ..DecodedComponent::default()
         }])
     }
@@ -956,11 +956,14 @@ mod tests {
             &mut Diagnostics::default(),
         )
         .unwrap();
-        assert_eq!(original[0].samples, &[i32::MIN, i32::MIN, i32::MAX, i32::MAX]);
+        assert_eq!(
+            original[0].samples.as_slice(),
+            &[i32::MIN, i32::MIN, i32::MAX, i32::MAX]
+        );
         assert_eq!(original[0].info.precision, 32);
-        assert_eq!(original[1].samples, &[255, 255, 129, 129]);
+        assert_eq!(original[1].samples.as_slice(), &[255, 255, 129, 129]);
         assert!(original[1].info.signed);
-        assert_eq!(original[2].samples, &[10, 10, 20, 20]);
+        assert_eq!(original[2].samples.as_slice(), &[10, 10, 20, 20]);
         assert_eq!(original.iter().map(|comp| comp.alpha).collect::<Vec<_>>(), [0, 0, 1]);
     }
 
@@ -975,8 +978,8 @@ mod tests {
         let mut original = plane(&[0, 1]);
         let mut diagnostics = Diagnostics::default();
         apply_colour(&header, &data, &mut original, Limits::default(), &mut diagnostics).unwrap();
-        assert_eq!(original[0].samples, &[10, 30]);
-        assert_eq!(original[1].samples, &[20, 40]);
+        assert_eq!(original[0].samples.as_slice(), &[10, 30]);
+        assert_eq!(original[1].samples.as_slice(), &[20, 40]);
         assert_eq!(
             diagnostics.entries(),
             &[Diagnostic::Warning(

@@ -74,7 +74,7 @@ pub enum Jp2Channels {
 #[derive(Clone, Debug, Default)]
 pub struct DecodedComponent {
     pub(crate) info: ComponentInfo,
-    pub(crate) samples: Vec<i32>,
+    pub(crate) samples: crate::tile::PlanePool,
     pub(crate) resolution: u32,
     pub(crate) alpha: u16,
 }
@@ -182,7 +182,7 @@ pub(crate) struct Workspace {
     image: crate::tile::PoolVec<DecodedComponent, 4>,
     /// Storage taken out of `image` while a whole-image tile is reconstructed directly into
     /// the image planes; moved back afterwards. Retained so warmed decodes allocate nothing.
-    taken: crate::tile::PoolVec<Option<Vec<i32>>, 4>,
+    taken: crate::tile::PoolVec<Option<crate::tile::PlanePool>, 4>,
     pub(crate) selection: crate::tile::PoolVec<u32, 4>,
     slot: crate::tile::PoolVec<Option<usize>, 4>,
     written: crate::tile::PoolVec<bool, 4>,
@@ -446,7 +446,7 @@ impl Workspace {
             plane.alpha = 0;
             if !single {
                 let count = sample_count(plane.info.width, plane.info.height)?;
-                resize(&mut plane.samples, count)?;
+                resize_pool(&mut plane.samples, count)?;
                 clear_plane(&mut plane.samples, plane.info.height as usize, executor);
             }
         }
@@ -483,15 +483,15 @@ fn image_capacity_bytes(image: &crate::tile::PoolVec<DecodedComponent, 4>) -> u6
     image.capacity_bytes()
         + image
             .iter()
-            .map(|component| capacity_bytes(&component.samples))
+            .map(|component| component.samples.capacity_bytes())
             .sum::<u64>()
 }
 
-fn taken_capacity_bytes(taken: &crate::tile::PoolVec<Option<Vec<i32>>, 4>) -> u64 {
+fn taken_capacity_bytes(taken: &crate::tile::PoolVec<Option<crate::tile::PlanePool>, 4>) -> u64 {
     taken.capacity_bytes()
         + taken
             .iter()
-            .map(|plane| plane.as_ref().map_or(0, capacity_bytes))
+            .map(|plane| plane.as_ref().map_or(0, |plane| plane.capacity_bytes()))
             .sum::<u64>()
 }
 
@@ -798,7 +798,7 @@ struct TileOutput<'a> {
     budget: &'a mut WorkBudget,
     slot: &'a [Option<usize>],
     image: &'a mut [DecodedComponent],
-    taken: &'a mut crate::tile::PoolVec<Option<Vec<i32>>, 4>,
+    taken: &'a mut crate::tile::PoolVec<Option<crate::tile::PlanePool>, 4>,
     written: &'a mut [bool],
 }
 
@@ -879,7 +879,7 @@ impl TileOutput<'_> {
         if caller_direct {
             // The destination replaces both usual locations for this tile's sample storage.
             for &slot in self.slot.iter().flatten() {
-                self.image[slot].samples = Vec::new();
+                self.image[slot].samples = crate::tile::PlanePool::default();
             }
         }
         let slot_dims: [Option<(u32, u32)>; 3] = core::array::from_fn(|index| {
@@ -924,7 +924,7 @@ impl TileOutput<'_> {
                         // Sized here; zeroed in `Reconstruction::prepare` (the PlanePrep stage),
                         // which runs inside the worker jobs on the staged parallel path.
                         let mut plane = core::mem::take(&mut self.image[slot].samples);
-                        resize(&mut plane, count)?;
+                        resize_pool(&mut plane, count)?;
                         taken[index] = Some(plane);
                     }
                     component.samples = 0..0;
@@ -1085,7 +1085,7 @@ impl TileOutput<'_> {
                     } else {
                         let samples = &pool.samples[component.samples.clone()];
                         let target = &mut self.image[slot];
-                        resize(&mut target.samples, samples.len())?;
+                        resize_pool(&mut target.samples, samples.len())?;
                         target.samples.copy_from_slice(samples);
                     }
                     self.written[slot] = true;
@@ -1196,7 +1196,7 @@ impl<'a> DirectPlanes<'a> {
     /// One plane per component, borrowed from storage taken out of the decoder's own image
     /// buffers. Used when the tile is the whole image, so reconstruction writes the image planes
     /// directly; the storage is moved back into the image afterwards, without copying samples.
-    fn from_owned(taken: &'a mut [Option<Vec<i32>>]) -> Self {
+    fn from_owned(taken: &'a mut [Option<crate::tile::PlanePool>]) -> Self {
         let count = taken.len();
         let mut map = if count <= INLINE_COMPONENTS {
             Self::Inline {
@@ -1210,7 +1210,7 @@ impl<'a> DirectPlanes<'a> {
         };
         let planes = map.as_mut();
         for (plane, taken) in planes.iter_mut().zip(taken) {
-            *plane = taken.as_deref_mut();
+            *plane = taken.as_mut().map(|plane| plane.as_mut_slice());
         }
         map
     }
@@ -1591,7 +1591,7 @@ fn copy_component(
     let actual = res[(source.res.start + resolution.min(source.minimum_num_resolutions - 1)) as usize].rect;
     let stride = requested.width() as usize;
     if requested.width() == target.info.width && requested.height() == target.info.height {
-        resize(&mut target.samples, samples.len())?;
+        resize_pool(&mut target.samples, samples.len())?;
         target.samples.copy_from_slice(samples);
         finish_whole(&mut target.samples, stride, actual, finish, jobs);
         return Ok(true);

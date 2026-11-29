@@ -404,6 +404,27 @@ impl<T: Clone + Default, const N: usize> core::ops::IndexMut<usize> for PoolVec<
     }
 }
 
+impl<T: Clone + Default, const N: usize> core::ops::Index<core::ops::RangeFull> for PoolVec<T, N> {
+    type Output = [T];
+    fn index(&self, _: core::ops::RangeFull) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::Index<core::ops::RangeFrom<usize>> for PoolVec<T, N> {
+    type Output = [T];
+    fn index(&self, range: core::ops::RangeFrom<usize>) -> &[T] {
+        &self.as_slice()[range]
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::Index<core::ops::RangeTo<usize>> for PoolVec<T, N> {
+    type Output = [T];
+    fn index(&self, range: core::ops::RangeTo<usize>) -> &[T] {
+        &self.as_slice()[range]
+    }
+}
+
 impl<T: Clone + Default, const N: usize> core::ops::Index<Range<usize>> for PoolVec<T, N> {
     type Output = [T];
     fn index(&self, range: Range<usize>) -> &[T] {
@@ -417,15 +438,17 @@ impl<T: Clone + Default, const N: usize> core::ops::IndexMut<Range<usize>> for P
     }
 }
 
-pub(crate) type CompPool = PoolVec<TileComp, 4>;
-pub(crate) type ResPool = PoolVec<Resolution, 8>;
-pub(crate) type BandPool = PoolVec<Band, 16>;
-pub(crate) type PrecinctPool = PoolVec<Precinct, 16>;
-pub(crate) type CblkPool = PoolVec<CodeBlock, 16>;
-pub(crate) type NodePool = PoolVec<TagNode, 32>;
-pub(crate) type SegPool = PoolVec<Segment, 48>;
-pub(crate) type ChunkPool = PoolVec<Range<usize>, 48>;
+pub(crate) type CompPool = PoolVec<TileComp, 8>;
+pub(crate) type ResPool = PoolVec<Resolution, 32>;
+pub(crate) type BandPool = PoolVec<Band, 64>;
+pub(crate) type PrecinctPool = PoolVec<Precinct, 64>;
+pub(crate) type CblkPool = PoolVec<CodeBlock, 64>;
+pub(crate) type NodePool = PoolVec<TagNode, 128>;
+pub(crate) type SegPool = PoolVec<Segment, 256>;
+pub(crate) type ChunkPool = PoolVec<Range<usize>, 256>;
 pub(crate) type SamplePool = PoolVec<i32, 64>;
+/// One decoded image component's plane: inline up to 16x16 so small decodes never allocate.
+pub(crate) type PlanePool = PoolVec<i32, 256>;
 
 #[derive(Debug, Default)]
 pub(crate) struct TilePool {

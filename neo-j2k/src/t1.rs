@@ -102,9 +102,14 @@ fn no_memory() -> Error {
     Error::static_message(ErrorKind::NoMemory, "Not enough memory to decode a code-block\n")
 }
 
+/// Grow a scratch buffer to at least `count` elements, keeping capacity across blocks/decodes.
+/// Buffers start empty and grow to the largest block actually decoded, so small images never
+/// pay for the 64x64 maximum up front.
 fn reserve_fixed<T: Copy + Default>(buffer: &mut Vec<T>, count: usize) -> Result<(), Error> {
-    if buffer.is_empty() {
-        buffer.try_reserve_exact(count).map_err(|_| no_memory())?;
+    if buffer.len() < count {
+        buffer
+            .try_reserve_exact(count - buffer.len())
+            .map_err(|_| no_memory())?;
         buffer.resize(count, T::default());
     }
     Ok(())
@@ -215,8 +220,8 @@ impl Scratch {
         } else {
             first
         };
-        reserve_fixed(&mut self.data, MAX_SAMPLES)?;
-        reserve_fixed(&mut self.flags, MAX_FLAGS)?;
+        reserve_fixed(&mut self.data, samples)?;
+        reserve_fixed(&mut self.flags, flag_count)?;
         let mut passes = Passes {
             data: &mut self.data[..samples],
             flags: &mut self.flags[..flag_count],

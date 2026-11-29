@@ -247,12 +247,14 @@ mod tests {
                 height,
                 ..ComponentInfo::default()
             },
-            samples: (0..width * height)
-                .map(|pixel| {
-                    let salt = u32::try_from(component + 1).unwrap();
-                    (pixel.wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x712a_019d)).cast_signed()
-                })
-                .collect(),
+            samples: crate::tile::PoolVec::from_vec(
+                (0..width * height)
+                    .map(|pixel| {
+                        let salt = u32::try_from(component + 1).unwrap();
+                        (pixel.wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x712a_019d)).cast_signed()
+                    })
+                    .collect(),
+            ),
             ..DecodedComponent::default()
         })
     }
