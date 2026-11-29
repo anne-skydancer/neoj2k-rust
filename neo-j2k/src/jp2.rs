@@ -736,7 +736,7 @@ fn assign_channels(defs: &[u8], image: &mut [DecodedComponent]) -> Result<(), Er
 pub(crate) fn apply_colour(
     header: &Jp2Header,
     data: &[u8],
-    image: &mut Vec<DecodedComponent>,
+    image: &mut crate::tile::PoolVec<DecodedComponent, 4>,
     limits: Limits,
     diagnostics: &mut Diagnostics,
 ) -> Result<(), Error> {
@@ -771,7 +771,7 @@ pub(crate) fn apply_colour(
                 ),
             ));
         }
-        *image = expand_palette(palette, mapping, data, image)?;
+        *image = crate::tile::PoolVec::from_vec(expand_palette(palette, mapping, data, image)?);
     }
     if let Some(defs) = defs {
         assign_channels(defs, image)?;
@@ -906,8 +906,8 @@ mod tests {
         );
     }
 
-    fn plane(samples: &[i32]) -> Vec<DecodedComponent> {
-        vec![DecodedComponent {
+    fn plane(samples: &[i32]) -> crate::tile::PoolVec<DecodedComponent, 4> {
+        crate::tile::PoolVec::from_vec(vec![DecodedComponent {
             info: ComponentInfo {
                 width: u32::try_from(samples.len()).unwrap(),
                 height: 1,
@@ -916,7 +916,7 @@ mod tests {
             },
             samples: samples.to_vec(),
             ..DecodedComponent::default()
-        }]
+        }])
     }
 
     #[test]

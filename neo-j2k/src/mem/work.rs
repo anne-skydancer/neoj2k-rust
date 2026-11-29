@@ -4,6 +4,7 @@
 //! The C++ working arena's block accounting, independent of Rust's storage layout.
 
 use super::CType;
+use crate::tile::PoolVec;
 use crate::{Error, ErrorKind};
 
 const HEADER: usize = 64;
@@ -19,7 +20,7 @@ pub(crate) struct Mark {
 
 #[derive(Debug)]
 pub(crate) struct WorkBudget {
-    blocks: Vec<usize>,
+    blocks: PoolVec<usize, 4>,
     cursor: Mark,
     next_block: usize,
     reserved: u64,
@@ -30,7 +31,7 @@ pub(crate) struct WorkBudget {
 impl Default for WorkBudget {
     fn default() -> Self {
         Self {
-            blocks: Vec::new(),
+            blocks: PoolVec::default(),
             cursor: Mark::default(),
             next_block: FIRST,
             reserved: 0,
@@ -42,7 +43,7 @@ impl Default for WorkBudget {
 
 impl WorkBudget {
     pub(crate) fn retained_bytes(&self) -> u64 {
-        super::capacity_bytes(&self.blocks)
+        self.blocks.capacity_bytes()
     }
 
     pub(crate) fn reset(&mut self, retain: u64, maximum: u64) {

@@ -203,8 +203,7 @@ impl<T: Clone + Default + core::fmt::Debug, const N: usize> core::fmt::Debug for
 }
 
 impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
-    /// Build a store from existing elements (tests).
-    #[cfg(test)]
+    /// Build a store from existing elements: inline when they fit, heap otherwise.
     pub(crate) fn from_vec(mut items: Vec<T>) -> Self {
         let len = items.len();
         let mut out = Self::default();
@@ -666,11 +665,17 @@ impl ResContext<'_> {
             budget.array(CType::Precinct, count)?;
             let precincts = append(&mut pool.precincts, count)?;
             pool.bands[band_index].precincts = precincts.clone();
-            for (cell, precinct_index) in
-                grid_cells(precinct_grid, gx.count(), gy.count()).zip(precincts.start as usize..)
-            {
-                let bounds = cell.clipped_to(bounds);
-                configure_precinct(pool, precinct_index, bounds, block_exp, budget)?;
+            if count == 1 {
+                // The common single-precinct band: one grid cell, no iterator.
+                let bounds = grid_cell(precinct_grid, 0, 0).clipped_to(bounds);
+                configure_precinct(pool, precincts.start as usize, bounds, block_exp, budget)?;
+            } else {
+                for (cell, precinct_index) in
+                    grid_cells(precinct_grid, gx.count(), gy.count()).zip(precincts.start as usize..)
+                {
+                    let bounds = cell.clipped_to(bounds);
+                    configure_precinct(pool, precinct_index, bounds, block_exp, budget)?;
+                }
             }
         }
         Ok(())
@@ -709,8 +714,13 @@ fn configure_precinct(
     budget.array(CType::CodeBlock, count)?;
     let cblks = append(&mut pool.cblks, count)?;
     pool.precincts[precinct_index].cblks = cblks.clone();
-    for (cell, block) in grid_cells([gx, gy], cw, ch).zip(&mut pool.cblks[idx(cblks)]) {
-        block.reset(cell.clipped_to(bounds));
+    if count == 1 {
+        // The common single-code-block precinct: one grid cell, no iterator.
+        pool.cblks[cblks.start as usize].reset(grid_cell([gx, gy], 0, 0).clipped_to(bounds));
+    } else {
+        for (cell, block) in grid_cells([gx, gy], cw, ch).zip(&mut pool.cblks[idx(cblks.clone())]) {
+            block.reset(cell.clipped_to(bounds));
+        }
     }
     Ok(())
 }
@@ -809,6 +819,18 @@ fn from_count(width: u32, height: u32, memory: u32, message: &'static str) -> Re
 }
 
 pub(crate) fn resize<T: Default>(items: &mut Vec<T>, count: usize) -> Result<(), Error> {
+    if let Some(additional) = count.checked_sub(items.len()) {
+        items.try_reserve_exact(additional).map_err(|_| no_memory())?;
+    }
+    items.resize_with(count, T::default);
+    Ok(())
+}
+
+/// `resize` for a `PoolVec`: inline slots need no reservation, heap growth maps to `no_memory`.
+pub(crate) fn resize_pool<T: Clone + Default, const N: usize>(
+    items: &mut PoolVec<T, N>,
+    count: usize,
+) -> Result<(), Error> {
     if let Some(additional) = count.checked_sub(items.len()) {
         items.try_reserve_exact(additional).map_err(|_| no_memory())?;
     }

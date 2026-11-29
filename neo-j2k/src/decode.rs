@@ -20,7 +20,7 @@ use crate::header::{
 use crate::mem::{CType, HeaderLedger, WorkBudget, capacity_bytes};
 use crate::t1;
 use crate::t2::{self, PacketInput};
-use crate::tile::{Resolution, Tile, TileComp, TilePool, append_samples, idx, resize};
+use crate::tile::{Resolution, Tile, TileComp, TilePool, append_samples, idx, resize, resize_pool};
 use crate::{ComponentInfo, Error, ErrorKind, Limits, dwt, mct};
 use core::ops::Range;
 use walk::{Pages, Walk, data_error, need_data};
@@ -71,7 +71,7 @@ pub enum Jp2Channels {
 }
 
 /// One decoded component, in row-major order.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DecodedComponent {
     pub(crate) info: ComponentInfo,
     pub(crate) samples: Vec<i32>,
@@ -179,12 +179,12 @@ pub(crate) struct Workspace {
     tier2: t2::Workspace,
     packed: Vec<u8>,
     combined: Vec<u8>,
-    image: Vec<DecodedComponent>,
+    image: crate::tile::PoolVec<DecodedComponent, 4>,
     /// Storage taken out of `image` while a whole-image tile is reconstructed directly into
     /// the image planes; moved back afterwards. Retained so warmed decodes allocate nothing.
-    taken: Vec<Option<Vec<i32>>>,
+    taken: crate::tile::PoolVec<Option<Vec<i32>>, 4>,
     pub(crate) selection: crate::tile::PoolVec<u32, 4>,
-    slot: Vec<Option<usize>>,
+    slot: crate::tile::PoolVec<Option<usize>, 4>,
     written: crate::tile::PoolVec<bool, 4>,
     pub(crate) truncated: bool,
     pub(crate) retained_work_bytes: u64,
@@ -220,7 +220,7 @@ impl Workspace {
             + capacity_bytes(&self.combined)
             + taken_bytes
             + self.selection.capacity_bytes()
-            + capacity_bytes(&self.slot)
+            + self.slot.capacity_bytes()
             + self.written.capacity_bytes();
 
         if bytes > limit {
@@ -229,12 +229,12 @@ impl Workspace {
         }
         if bytes > limit {
             if !keep_image {
-                self.image = Vec::new();
+                self.image = crate::tile::PoolVec::default();
                 bytes -= image_bytes;
             }
             bytes -= self.tile.pool.samples.release();
             bytes -= taken_bytes;
-            self.taken = Vec::new();
+            self.taken = crate::tile::PoolVec::default();
         }
         if bytes > limit {
             bytes -= self.serial.wavelet.retained_bytes();
@@ -255,9 +255,9 @@ impl Workspace {
             self.budget = WorkBudget::default();
             self.tile_ledger = HeaderLedger::default();
             self.selection = crate::tile::PoolVec::default();
-            self.slot = Vec::new();
+            self.slot = crate::tile::PoolVec::default();
             self.written = crate::tile::PoolVec::default();
-            self.taken = Vec::new();
+            self.taken = crate::tile::PoolVec::default();
             bytes = 0;
         }
         self.retained_work_bytes = bytes;
@@ -274,7 +274,7 @@ impl Workspace {
         &self.slot
     }
 
-    pub(crate) fn image_mut(&mut self) -> &mut Vec<DecodedComponent> {
+    pub(crate) fn image_mut(&mut self) -> &mut crate::tile::PoolVec<DecodedComponent, 4> {
         &mut self.image
     }
 
@@ -302,7 +302,7 @@ impl Workspace {
     }
 
     pub(crate) fn reset_selection(&mut self, count: usize, selection: Option<&[u32]>) -> Result<(), Error> {
-        resize(&mut self.slot, count)?;
+        resize_pool(&mut self.slot, count)?;
         self.selection.clear();
         self.selection
             .try_reserve_exact(selection.map_or(count, <[u32]>::len))
@@ -434,7 +434,7 @@ impl Workspace {
         single: bool,
         executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
-        resize(&mut self.image, self.selection.len())?;
+        resize_pool(&mut self.image, self.selection.len())?;
         self.written
             .try_reserve(self.selection.len())
             .map_err(|_| no_memory())?;
@@ -479,16 +479,16 @@ fn release_vec<T>(storage: &mut Vec<T>, total: &mut u64) {
     *storage = Vec::new();
 }
 
-fn image_capacity_bytes(image: &Vec<DecodedComponent>) -> u64 {
-    capacity_bytes(image)
+fn image_capacity_bytes(image: &crate::tile::PoolVec<DecodedComponent, 4>) -> u64 {
+    image.capacity_bytes()
         + image
             .iter()
             .map(|component| capacity_bytes(&component.samples))
             .sum::<u64>()
 }
 
-fn taken_capacity_bytes(taken: &Vec<Option<Vec<i32>>>) -> u64 {
-    capacity_bytes(taken)
+fn taken_capacity_bytes(taken: &crate::tile::PoolVec<Option<Vec<i32>>, 4>) -> u64 {
+    taken.capacity_bytes()
         + taken
             .iter()
             .map(|plane| plane.as_ref().map_or(0, capacity_bytes))
@@ -798,7 +798,7 @@ struct TileOutput<'a> {
     budget: &'a mut WorkBudget,
     slot: &'a [Option<usize>],
     image: &'a mut [DecodedComponent],
-    taken: &'a mut Vec<Option<Vec<i32>>>,
+    taken: &'a mut crate::tile::PoolVec<Option<Vec<i32>>, 4>,
     written: &'a mut [bool],
 }
 
@@ -908,7 +908,7 @@ impl TileOutput<'_> {
             let comps = self.tile.comps.clone();
             pool.samples.clear();
             if into_image {
-                resize(taken, pool.comps[idx(comps.clone())].len())?;
+                resize_pool(taken, pool.comps[idx(comps.clone())].len())?;
             }
             for (index, component) in pool.comps[idx(comps.clone())].iter_mut().enumerate() {
                 let selected = self.slot.get(index).copied().flatten();
