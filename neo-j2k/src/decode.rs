@@ -183,9 +183,9 @@ pub(crate) struct Workspace {
     /// Storage taken out of `image` while a whole-image tile is reconstructed directly into
     /// the image planes; moved back afterwards. Retained so warmed decodes allocate nothing.
     taken: Vec<Option<Vec<i32>>>,
-    pub(crate) selection: Vec<u32>,
+    pub(crate) selection: crate::tile::PoolVec<u32, 4>,
     slot: Vec<Option<usize>>,
-    written: Vec<bool>,
+    written: crate::tile::PoolVec<bool, 4>,
     pub(crate) truncated: bool,
     pub(crate) retained_work_bytes: u64,
 }
@@ -219,9 +219,9 @@ impl Workspace {
             + capacity_bytes(&self.packed)
             + capacity_bytes(&self.combined)
             + taken_bytes
-            + capacity_bytes(&self.selection)
+            + self.selection.capacity_bytes()
             + capacity_bytes(&self.slot)
-            + capacity_bytes(&self.written);
+            + self.written.capacity_bytes();
 
         if bytes > limit {
             release_vec(&mut self.combined, &mut bytes);
@@ -232,7 +232,7 @@ impl Workspace {
                 self.image = Vec::new();
                 bytes -= image_bytes;
             }
-            release_vec(&mut self.tile.pool.samples, &mut bytes);
+            bytes -= self.tile.pool.samples.release();
             bytes -= taken_bytes;
             self.taken = Vec::new();
         }
@@ -254,9 +254,9 @@ impl Workspace {
             self.tier2 = t2::Workspace::default();
             self.budget = WorkBudget::default();
             self.tile_ledger = HeaderLedger::default();
-            self.selection = Vec::new();
+            self.selection = crate::tile::PoolVec::default();
             self.slot = Vec::new();
-            self.written = Vec::new();
+            self.written = crate::tile::PoolVec::default();
             self.taken = Vec::new();
             bytes = 0;
         }
@@ -435,7 +435,10 @@ impl Workspace {
         executor: Option<&dyn Executor>,
     ) -> Result<(), Error> {
         resize(&mut self.image, self.selection.len())?;
-        resize(&mut self.written, self.selection.len())?;
+        self.written
+            .try_reserve(self.selection.len())
+            .map_err(|_| no_memory())?;
+        self.written.resize(self.selection.len(), false);
         self.written.fill(false);
         for (plane, &component) in self.image.iter_mut().zip(&self.selection) {
             plane.info = components[component as usize];
@@ -494,15 +497,15 @@ fn taken_capacity_bytes(taken: &Vec<Option<Vec<i32>>>) -> u64 {
 
 fn tile_capacity_bytes(tile: &Tile) -> u64 {
     let pool = &tile.pool;
-    capacity_bytes(&pool.comps)
-        + capacity_bytes(&pool.res)
-        + capacity_bytes(&pool.bands)
-        + capacity_bytes(&pool.precincts)
-        + capacity_bytes(&pool.cblks)
-        + capacity_bytes(&pool.nodes)
-        + capacity_bytes(&pool.segs)
-        + capacity_bytes(&pool.chunks)
-        + capacity_bytes(&pool.samples)
+    pool.comps.capacity_bytes()
+        + pool.res.capacity_bytes()
+        + pool.bands.capacity_bytes()
+        + pool.precincts.capacity_bytes()
+        + pool.cblks.capacity_bytes()
+        + pool.nodes.capacity_bytes()
+        + pool.segs.capacity_bytes()
+        + pool.chunks.capacity_bytes()
+        + pool.samples.capacity_bytes()
 }
 
 #[derive(Debug, Default)]

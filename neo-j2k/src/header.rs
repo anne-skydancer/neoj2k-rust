@@ -50,7 +50,7 @@ pub(crate) struct HeaderSettings {
     pub(crate) allow_varying_depth: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SizComponent {
     pub(crate) prec: u8,
     pub(crate) sgnd: u8,
@@ -79,14 +79,14 @@ pub(crate) struct TlmEntry {
 /// The sparse markers use one index per component and one value per override.
 #[derive(Debug)]
 struct Overrides<T> {
-    indices: Vec<Option<NonZeroUsize>>,
+    indices: crate::tile::PoolVec<Option<NonZeroUsize>, 4>,
     values: Vec<T>,
 }
 
 impl<T> Default for Overrides<T> {
     fn default() -> Self {
         Self {
-            indices: Vec::new(),
+            indices: crate::tile::PoolVec::default(),
             values: Vec::new(),
         }
     }
@@ -123,13 +123,13 @@ pub(crate) struct MainHeader {
     pub(crate) tw: u32,
     pub(crate) th: u32,
     pub(crate) numcomps: u32,
-    pub(crate) comps: Vec<SizComponent>,
+    pub(crate) comps: crate::tile::PoolVec<SizComponent, 4>,
     pub(crate) cod: TileCoding,
     pub(crate) cod_style: CodingStyle,
     pub(crate) qcd: Quantization,
     coc: Overrides<CodingStyle>,
     qcc: Overrides<Quantization>,
-    rgn: Vec<Option<u8>>,
+    rgn: crate::tile::PoolVec<Option<u8>, 4>,
     pub(crate) poc: Vec<PocEntry>,
     pub(crate) ppm_data: Vec<u8>,
     pub(crate) ppm_lengths: Vec<u32>,

@@ -7,8 +7,8 @@ use std::ops::Range;
 
 use crate::geometry::Rect;
 use crate::header::{PocEntry, TileCoding};
-use crate::mem::{CType, WorkBudget, capacity_bytes};
-use crate::tile::Tile;
+use crate::mem::{CType, WorkBudget};
+use crate::tile::{PoolVec, Tile};
 use crate::{Error, ErrorKind};
 
 // The work arena charges sizeof/alignof of C++ PiComp and PiResolution, respectively.
@@ -37,11 +37,11 @@ impl Resolution {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Component {
     dx: u32,
     dy: u32,
-    resolutions: Vec<Resolution>,
+    resolutions: PoolVec<Resolution, 8>,
     step: (u32, u32),
 }
 
@@ -97,7 +97,7 @@ fn coordinates(bounds: Range<u32>, step: u32) -> impl Iterator<Item = u32> {
 #[derive(Debug, Default)]
 pub(super) struct Grid {
     rect: Rect,
-    components: Vec<Component>,
+    components: PoolVec<Component, 4>,
     active: usize,
     max_res: usize,
     max_prec: usize,
@@ -108,7 +108,7 @@ fn no_memory() -> Error {
     Error::static_message(ErrorKind::NoMemory, "Not enough memory for the packet iterator\n")
 }
 
-fn grow<T: Default>(array: &mut Vec<T>, len: usize) -> Result<(), Error> {
+fn grow<T: Clone + Default, const N: usize>(array: &mut PoolVec<T, N>, len: usize) -> Result<(), Error> {
     if len > array.len() {
         array.try_reserve_exact(len - array.len()).map_err(|_| no_memory())?;
         array.resize_with(len, T::default);
@@ -118,11 +118,11 @@ fn grow<T: Default>(array: &mut Vec<T>, len: usize) -> Result<(), Error> {
 
 impl Grid {
     pub(super) fn retained_bytes(&self) -> u64 {
-        capacity_bytes(&self.components)
+        self.components.capacity_bytes()
             + self
                 .components
                 .iter()
-                .map(|component| capacity_bytes(&component.resolutions))
+                .map(|component| component.resolutions.capacity_bytes())
                 .sum::<u64>()
     }
 
@@ -370,7 +370,7 @@ struct Window {
 
 #[derive(Debug, Default)]
 pub(super) struct Seen {
-    words: Vec<u64>,
+    words: PoolVec<u64, 4>,
     max_res: usize,
     max_prec: usize,
     comps: usize,
@@ -378,7 +378,7 @@ pub(super) struct Seen {
 
 impl Seen {
     pub(super) fn retained_bytes(&self) -> u64 {
-        capacity_bytes(&self.words)
+        self.words.capacity_bytes()
     }
 
     pub(super) fn insert(&mut self, packet: Packet) -> bool {
@@ -407,7 +407,7 @@ mod tests {
         let comp = || Component {
             dx: 1,
             dy: 1,
-            resolutions: vec![
+            resolutions: PoolVec::from_vec(vec![
                 Resolution {
                     pdx: 0,
                     pdy: 0,
@@ -420,12 +420,12 @@ mod tests {
                     pw: 2,
                     ph: 1,
                 },
-            ],
+            ]),
             step: (2, 1),
         };
         let grid = Grid {
             rect,
-            components: vec![comp(), comp()],
+            components: PoolVec::from_vec(vec![comp(), comp()]),
             active: 2,
             max_res: 2,
             max_prec: 2,

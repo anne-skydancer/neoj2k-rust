@@ -68,13 +68,13 @@ pub(crate) const TWO_INV_K: f32 = f32::from_bits(0x3fd0_1800);
 /// Scratch for a line or a batch of adjacent lines, reused across tile-components.
 #[derive(Debug, Default)]
 pub(crate) struct Workspace {
-    line: Vec<i32>,
+    line: crate::tile::PoolVec<i32, 8>,
     parallel_lines: Vec<Vec<i32>>,
 }
 
 impl Workspace {
     pub(crate) fn retained_bytes(&self) -> u64 {
-        crate::mem::capacity_bytes(&self.line)
+        self.line.capacity_bytes()
             + crate::mem::capacity_bytes(&self.parallel_lines)
             + self.parallel_lines.iter().map(crate::mem::capacity_bytes).sum::<u64>()
     }
@@ -226,7 +226,15 @@ fn inverse_with<const VECTOR: bool>(
     Ok(())
 }
 
-fn reserve_line(line: &mut Vec<i32>, size: usize) -> Result<(), Error> {
+fn reserve_line(line: &mut crate::tile::PoolVec<i32, 8>, size: usize) -> Result<(), Error> {
+    if line.len() < size {
+        line.try_reserve_exact(size - line.len()).map_err(|_| no_memory())?;
+        line.resize(size, 0);
+    }
+    Ok(())
+}
+
+fn reserve_line_vec(line: &mut Vec<i32>, size: usize) -> Result<(), Error> {
     if line.len() < size {
         line.try_reserve_exact(size - line.len()).map_err(|_| no_memory())?;
         line.resize(size, 0);
@@ -572,7 +580,10 @@ impl Level {
             }
             lines.resize_with(count, Vec::new);
         }
-        if lines[..count].iter_mut().any(|line| reserve_line(line, width).is_err()) {
+        if lines[..count]
+            .iter_mut()
+            .any(|line| reserve_line_vec(line, width).is_err())
+        {
             *lines = Vec::new();
             return false;
         }
@@ -658,7 +669,7 @@ impl Level {
         };
         if lines[..count]
             .iter_mut()
-            .any(|line| reserve_line(line, scratch_size).is_err())
+            .any(|line| reserve_line_vec(line, scratch_size).is_err())
         {
             *lines = Vec::new();
             return false;

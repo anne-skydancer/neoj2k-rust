@@ -7,7 +7,6 @@ use crate::error::Diagnostics;
 use crate::mem::{CType, WorkBudget};
 use crate::tile::{CodeBlock, Resolution, Segment, Tile, TilePool, idx};
 use crate::{Error, ErrorKind};
-use core::ops::Range;
 
 use super::progression::Packet;
 use super::{Bio, PacketInput};
@@ -412,7 +411,7 @@ fn init_segment(
     block: &mut CodeBlock,
     at: usize,
     cblksty: u8,
-    segs: &mut Vec<Segment>,
+    segs: &mut crate::tile::SegPool,
     budget: &mut WorkBudget,
 ) -> Result<(), Error> {
     const MESSAGE: &str = "";
@@ -455,7 +454,11 @@ fn init_segment(
 
 /// Reserve chunk slots for the block in the pool, moving its live chunks to the pool's tail
 /// when its range is too small, like a per-block `Vec` reallocation.
-fn grow_chunks(block: &mut CodeBlock, chunks: &mut Vec<Range<usize>>, budget: &mut WorkBudget) -> Result<(), Error> {
+fn grow_chunks(
+    block: &mut CodeBlock,
+    chunks: &mut crate::tile::ChunkPool,
+    budget: &mut WorkBudget,
+) -> Result<(), Error> {
     const MESSAGE: &str = "cannot allocate opj_tcd_seg_data_chunk_t* array";
     let len = block.numchunks as usize;
     if len == 0 || (len >= 4 && len.is_power_of_two()) {

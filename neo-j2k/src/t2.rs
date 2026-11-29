@@ -46,7 +46,7 @@
 
 use crate::error::Diagnostics;
 use crate::header::{PocEntry, TileCoding};
-use crate::mem::{CType, WorkBudget, capacity_bytes};
+use crate::mem::{CType, WorkBudget};
 use crate::tile::{TagNode, Tile};
 use crate::{Error, ErrorKind};
 use core::ops::Range;
@@ -81,16 +81,16 @@ pub(crate) struct PacketInput<'data, 'cursor, 'ppm> {
 pub(crate) struct Workspace {
     grid: Grid,
     seen: Seen,
-    decoded: Vec<u32>,
-    first_pass_failed: Vec<bool>,
+    decoded: crate::tile::PoolVec<u32, 8>,
+    first_pass_failed: crate::tile::PoolVec<bool, 8>,
 }
 
 impl Workspace {
     pub(crate) fn retained_bytes(&self) -> u64 {
         self.grid.retained_bytes()
             + self.seen.retained_bytes()
-            + capacity_bytes(&self.decoded)
-            + capacity_bytes(&self.first_pass_failed)
+            + self.decoded.capacity_bytes()
+            + self.first_pass_failed.capacity_bytes()
     }
 }
 
@@ -182,8 +182,8 @@ pub(crate) fn read_packets<'work>(
     Ok(decoded)
 }
 
-fn packet_array<T: Copy>(
-    array: &mut Vec<T>,
+fn packet_array<T: Clone + Default, const N: usize>(
+    array: &mut crate::tile::PoolVec<T, N>,
     ty: CType,
     count: usize,
     value: T,
@@ -193,7 +193,7 @@ fn packet_array<T: Copy>(
     array
         .try_reserve_exact(count.saturating_sub(array.len()))
         .map_err(|_| Error::static_message(ErrorKind::NoMemory, "Not enough memory for a packet iterator array\n"))?;
-    array.resize(count, value);
+    array.resize(count, value.clone());
     array.fill(value);
     Ok(())
 }
@@ -356,7 +356,7 @@ fn tree_no_memory() -> Error {
 
 impl TagTree {
     #[cfg(test)]
-    pub(crate) fn new(width: u32, height: u32, nodes: &mut Vec<TagNode>) -> Result<Self, Error> {
+    pub(crate) fn new(width: u32, height: u32, nodes: &mut crate::tile::NodePool) -> Result<Self, Error> {
         let mut tree = Self::default();
         tree.configure(width, height, Self::node_count(width, height)?, nodes)?;
         Ok(tree)
@@ -383,7 +383,7 @@ impl TagTree {
         width: u32,
         height: u32,
         total: usize,
-        nodes: &mut Vec<TagNode>,
+        nodes: &mut crate::tile::NodePool,
     ) -> Result<(), Error> {
         let start = nodes.len();
         nodes.try_reserve(total).map_err(|_| tree_no_memory())?;
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn repeated_thresholds_share_the_decoded_root_and_leaf_values() {
-        let mut nodes = Vec::new();
+        let mut nodes = crate::tile::NodePool::default();
         let mut tree = TagTree::new(2, 1, &mut nodes).unwrap();
         let mut bio = Bio::new(&[0b1100_1000]);
         assert!(tree.decode(tree_nodes(&tree, &mut nodes), &mut bio, 0, 1).unwrap());
@@ -671,9 +671,9 @@ mod tests {
         let bytes = [0x20, 0x3f, 0xff, 0x56, 0xe3, 0x76, 0x01, 0x21, 0x11, 0xff];
         for (width, height) in [(1, 1), (2, 1), (3, 2), (7, 5)] {
             for length in 0..=bytes.len() {
-                let mut direct_nodes = Vec::new();
+                let mut direct_nodes = crate::tile::NodePool::default();
                 let direct = TagTree::new(width, height, &mut direct_nodes).unwrap();
-                let mut stepped_nodes = Vec::new();
+                let mut stepped_nodes = crate::tile::NodePool::default();
                 let stepped = TagTree::new(width, height, &mut stepped_nodes).unwrap();
                 let mut first = Bio::new(&bytes[..length]);
                 let mut second = Bio::new(&bytes[..length]);
@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn odd_grids_share_intermediate_nodes_and_reject_invalid_leaves() {
-        let mut nodes = Vec::new();
+        let mut nodes = crate::tile::NodePool::default();
         let tree = TagTree::new(3, 2, &mut nodes).unwrap();
         assert_eq!(nodes.len(), 9);
         let mut bio = Bio::new(&[0b1110_0000]);
@@ -713,7 +713,7 @@ mod tests {
             ErrorKind::Data
         );
 
-        let mut empty_nodes = Vec::new();
+        let mut empty_nodes = crate::tile::NodePool::default();
         let empty = TagTree::new(0, 7, &mut empty_nodes).unwrap();
         assert!(empty_nodes.is_empty());
         assert_eq!(

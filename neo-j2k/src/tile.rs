@@ -9,7 +9,8 @@ use crate::header::{MainHeader, SizComponent, tile::TileComponentParams};
 use crate::mem::{CType, WorkBudget};
 use crate::t2::TagTree;
 use crate::{Error, ErrorKind};
-use core::ops::Range;
+use core::ops::{DerefMut, Range};
+use std::collections::TryReserveError;
 
 const OPJ_PRECINCT_BYTES: u32 = 56;
 const OPJ_BLOCK_BYTES: u32 = 88;
@@ -30,6 +31,12 @@ pub(crate) struct Segment {
 pub(crate) struct TagNode {
     pub(crate) value: i32,
     pub(crate) low: i32,
+}
+
+impl Default for TagNode {
+    fn default() -> Self {
+        Self::UNSET
+    }
 }
 
 impl TagNode {
@@ -170,17 +177,268 @@ impl TileComp {
 /// per-code-block `Vec` of the old layout is one of these arrays, so a fresh decode allocates
 /// one buffer per type instead of one per struct. Parent structs address their children with
 /// ranges into the matching pool.
+/// A small inline-first store for one pool array: elements up to `N` live in the struct
+/// itself (no heap allocation), larger arrays spill to one heap `Vec`. Safe because every
+/// pool element type is `Clone + Default`. Only the heap part counts as retained capacity.
+pub(crate) struct PoolVec<T: Clone + Default, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    heap: Vec<T>,
+}
+
+impl<T: Clone + Default, const N: usize> Default for PoolVec<T, N> {
+    fn default() -> Self {
+        Self {
+            inline: [(); N].map(|_| T::default()),
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone + Default + core::fmt::Debug, const N: usize> core::fmt::Debug for PoolVec<T, N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<T: Clone + Default, const N: usize> PoolVec<T, N> {
+    /// Build a store from existing elements (tests).
+    #[cfg(test)]
+    pub(crate) fn from_vec(mut items: Vec<T>) -> Self {
+        let len = items.len();
+        let mut out = Self::default();
+        if len > N {
+            out.heap = items;
+        } else {
+            out.inline[..len].clone_from_slice(&items);
+            items.clear();
+        }
+        out.len = len;
+        out
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        // Keep the heap capacity: a spilled pool stays in heap mode across decodes.
+        self.heap.clear();
+    }
+
+    /// Whether the store has spilled to the heap (and keeps its capacity across clears).
+    fn heap_mode(&self) -> bool {
+        self.heap.capacity() > 0
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.heap_mode() {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        let len = self.len;
+        if !self.heap_mode() && len == N {
+            let mut heap = Vec::new();
+            heap.extend_from_slice(&self.inline[..len]);
+            self.heap = heap;
+        }
+        if self.heap_mode() {
+            self.heap.push(value);
+        } else {
+            self.inline[len] = value;
+        }
+        self.len = len + 1;
+    }
+
+    pub(crate) fn extend(&mut self, iter: impl IntoIterator<Item = T>) {
+        for value in iter {
+            self.push(value);
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, count: usize) {
+        if count < self.len {
+            self.len = count;
+            if self.heap_mode() {
+                self.heap.truncate(count);
+            }
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        if self.heap_mode() {
+            &self.heap
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+
+    /// Total element capacity, inline slots included.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        if self.heap_mode() { self.heap.capacity() } else { N }
+    }
+
+    /// Heap capacity only, in bytes: inline storage belongs to the parent struct.
+    pub(crate) fn capacity_bytes(&self) -> u64 {
+        self.heap.capacity() as u64 * size_of::<T>() as u64
+    }
+
+    /// Drop the heap buffer, returning the bytes freed.
+    pub(crate) fn release(&mut self) -> u64 {
+        let bytes = self.capacity_bytes();
+        self.heap = Vec::new();
+        self.len = 0;
+        bytes
+    }
+
+    /// Make room for `additional` more elements.
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        if !self.heap_mode() && self.len + additional <= N {
+            return Ok(());
+        }
+        if !self.heap_mode() {
+            let mut heap = Vec::new();
+            heap.try_reserve(self.len + additional)?;
+            heap.extend_from_slice(&self.inline[..self.len]);
+            self.heap = heap;
+        }
+        self.heap.try_reserve(additional)
+    }
+
+    pub(crate) fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        if !self.heap_mode() && self.len + additional <= N {
+            return Ok(());
+        }
+        if !self.heap_mode() {
+            let mut heap = Vec::new();
+            heap.try_reserve_exact(self.len + additional)?;
+            heap.extend_from_slice(&self.inline[..self.len]);
+            self.heap = heap;
+        }
+        self.heap.try_reserve_exact(additional)
+    }
+
+    pub(crate) fn resize(&mut self, count: usize, value: T) {
+        self.resize_with(count, || value.clone());
+    }
+
+    pub(crate) fn resize_with(&mut self, count: usize, mut f: impl FnMut() -> T) {
+        if !self.heap_mode() && count <= N {
+            if count > self.len {
+                for slot in &mut self.inline[self.len..count] {
+                    *slot = f();
+                }
+            }
+            self.len = count;
+            return;
+        }
+        if !self.heap_mode() {
+            let mut heap = Vec::with_capacity(count.max(self.len));
+            heap.extend_from_slice(&self.inline[..self.len]);
+            self.heap = heap;
+        }
+        self.heap.resize_with(count, &mut f);
+        self.len = count;
+    }
+}
+
+impl<T: Clone + Default, const N: usize> Clone for PoolVec<T, N> {
+    fn clone(&self) -> Self {
+        Self {
+            inline: self.inline.clone(),
+            len: self.len,
+            heap: self.heap.clone(),
+        }
+    }
+}
+
+impl<'a, T: Clone + Default, const N: usize> IntoIterator for &'a PoolVec<T, N> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a, T: Clone + Default, const N: usize> IntoIterator for &'a mut PoolVec<T, N> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::Deref for PoolVec<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::DerefMut for PoolVec<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.heap_mode() {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.len]
+        }
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::Index<usize> for PoolVec<T, N> {
+    type Output = T;
+    fn index(&self, index: usize) -> &T {
+        &self.as_slice()[index]
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::IndexMut<usize> for PoolVec<T, N> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        &mut self.deref_mut()[index]
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::Index<Range<usize>> for PoolVec<T, N> {
+    type Output = [T];
+    fn index(&self, range: Range<usize>) -> &[T] {
+        &self.as_slice()[range]
+    }
+}
+
+impl<T: Clone + Default, const N: usize> core::ops::IndexMut<Range<usize>> for PoolVec<T, N> {
+    fn index_mut(&mut self, range: Range<usize>) -> &mut [T] {
+        &mut self.deref_mut()[range]
+    }
+}
+
+pub(crate) type CompPool = PoolVec<TileComp, 4>;
+pub(crate) type ResPool = PoolVec<Resolution, 8>;
+pub(crate) type BandPool = PoolVec<Band, 16>;
+pub(crate) type PrecinctPool = PoolVec<Precinct, 16>;
+pub(crate) type CblkPool = PoolVec<CodeBlock, 16>;
+pub(crate) type NodePool = PoolVec<TagNode, 32>;
+pub(crate) type SegPool = PoolVec<Segment, 48>;
+pub(crate) type ChunkPool = PoolVec<Range<usize>, 48>;
+pub(crate) type SamplePool = PoolVec<i32, 64>;
+
 #[derive(Debug, Default)]
 pub(crate) struct TilePool {
-    pub(crate) comps: Vec<TileComp>,
-    pub(crate) res: Vec<Resolution>,
-    pub(crate) bands: Vec<Band>,
-    pub(crate) precincts: Vec<Precinct>,
-    pub(crate) cblks: Vec<CodeBlock>,
-    pub(crate) nodes: Vec<TagNode>,
-    pub(crate) segs: Vec<Segment>,
-    pub(crate) chunks: Vec<Range<usize>>,
-    pub(crate) samples: Vec<i32>,
+    pub(crate) comps: CompPool,
+    pub(crate) res: ResPool,
+    pub(crate) bands: BandPool,
+    pub(crate) precincts: PrecinctPool,
+    pub(crate) cblks: CblkPool,
+    pub(crate) nodes: NodePool,
+    pub(crate) segs: SegPool,
+    pub(crate) chunks: ChunkPool,
+    pub(crate) samples: SamplePool,
 }
 
 impl TilePool {
@@ -254,11 +512,12 @@ impl Tile {
 }
 
 /// Append `count` default elements to a pool array and return their range.
-pub(crate) fn append<T: Default>(storage: &mut Vec<T>, count: usize) -> Result<Range<u32>, Error> {
+pub(crate) fn append<T: Clone + Default, const N: usize>(
+    storage: &mut PoolVec<T, N>,
+    count: usize,
+) -> Result<Range<u32>, Error> {
     let start = storage.len();
     if count != 0 {
-        // Grow amortized: the pools are filled item by item, and a fresh decode should
-        // reserve each pool a small number of times, not once per struct.
         storage.try_reserve(count).map_err(|_| no_memory())?;
         storage.resize_with(start + count, T::default);
     }
@@ -269,7 +528,7 @@ pub(crate) fn append<T: Default>(storage: &mut Vec<T>, count: usize) -> Result<R
 }
 
 /// Append `count` zeroed samples to the sample pool and return their range (in `i32` units).
-pub(crate) fn append_samples(storage: &mut Vec<i32>, count: usize) -> Result<Range<usize>, Error> {
+pub(crate) fn append_samples(storage: &mut SamplePool, count: usize) -> Result<Range<usize>, Error> {
     let start = storage.len();
     if count != 0 {
         storage.try_reserve(count).map_err(|_| no_memory())?;

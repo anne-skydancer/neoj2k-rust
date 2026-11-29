@@ -9,7 +9,7 @@ use crate::header::{
     HeaderSettings, MainHeader,
     tile::{self, TileDirectory, TileMarker},
 };
-use crate::mem::{CType, HeaderLedger, WorkBudget, capacity_bytes};
+use crate::mem::{CType, HeaderLedger, WorkBudget};
 use crate::stream::StreamBounds;
 use crate::{Error, ErrorKind, Limits};
 use core::ops::Range;
@@ -32,14 +32,14 @@ enum Position {
     PrematureEof,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct TileParts {
     next_part: u32,
     total_parts: u32,
     seen: bool,
     cut: bool,
     ppt_merged: bool,
-    ranges: Vec<Range<usize>>,
+    ranges: crate::tile::PoolVec<Range<usize>, 4>,
 }
 
 impl TileParts {
@@ -53,10 +53,10 @@ impl TileParts {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Page {
     active: bool,
-    tiles: Vec<TileParts>,
+    tiles: crate::tile::PoolVec<TileParts, 4>,
 }
 
 #[derive(Debug, Default)]
@@ -68,14 +68,14 @@ pub(super) struct Pages {
 impl Pages {
     pub(super) fn retained_bytes(&self) -> u64 {
         self.overrides.retained_bytes()
-            + capacity_bytes(&self.parts.pages)
+            + self.parts.pages.capacity_bytes()
             + self
                 .parts
                 .pages
                 .iter()
                 .map(|page| {
-                    capacity_bytes(&page.tiles)
-                        + page.tiles.iter().map(|tile| capacity_bytes(&tile.ranges)).sum::<u64>()
+                    page.tiles.capacity_bytes()
+                        + page.tiles.iter().map(|tile| tile.ranges.capacity_bytes()).sum::<u64>()
                 })
                 .sum::<u64>()
     }
@@ -84,7 +84,7 @@ impl Pages {
 #[derive(Debug, Default)]
 struct PartPages {
     active: bool,
-    pages: Vec<Page>,
+    pages: crate::tile::PoolVec<Page, 1>,
 }
 
 impl PartPages {
@@ -104,7 +104,13 @@ impl PartPages {
         if !self.active {
             let count = tiles.div_ceil(PAGE_SIZE) as usize;
             budget.array(CType::U64, count)?;
-            super::super::tile::resize(&mut self.pages, count)?;
+            self.pages.try_reserve(count).map_err(|_| {
+                header_error(
+                    "Not enough memory for the tile pages
+",
+                )
+            })?;
+            self.pages.resize(count, Page::default());
             self.active = true;
         }
         let index = tile / PAGE_SIZE;
@@ -112,7 +118,13 @@ impl PartPages {
         if !page.active {
             let count = (tiles - index * PAGE_SIZE).min(PAGE_SIZE) as usize;
             budget.charge(count * WALK_BYTES, 16)?;
-            super::super::tile::resize(&mut page.tiles, count)?;
+            page.tiles.try_reserve(count).map_err(|_| {
+                header_error(
+                    "Not enough memory for the tile parts
+",
+                )
+            })?;
+            page.tiles.resize(count, TileParts::default());
             page.active = true;
         }
         Ok(&mut page.tiles[(tile % PAGE_SIZE) as usize])
