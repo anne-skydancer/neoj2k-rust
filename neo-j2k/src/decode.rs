@@ -575,15 +575,16 @@ impl Components<'_, '_> {
             let (head, tail) = rest.split_at_mut(len);
             rest = tail;
             if slot.is_some() {
-                let destination = self
+                let direct = self
                     .direct
                     .as_deref_mut()
-                    .and_then(|planes| planes[index].as_deref_mut())
-                    .unwrap_or(head);
+                    .and_then(|planes| planes[index].as_deref_mut());
+                let zero = direct.is_some() && self.direct_owned;
+                let destination = direct.unwrap_or(head);
                 let owned = self.direct_owned;
                 let mut plane = timed!(
                     crate::stage::Stage::PlanePrep,
-                    Reconstruction::prepare(component.clone(), self.blocks, destination, owned)
+                    Reconstruction::prepare(component.clone(), self.blocks, destination, owned, zero)
                 )?;
                 inverse_component(&mut plane, resolution, data, scratch, diagnostics)?;
             }
@@ -689,8 +690,9 @@ impl Components<'_, '_> {
             let (head, tail) = rest.split_at_mut(len);
             rest = tail;
             if slot.is_some() {
+                let zero = samples.is_some() && self.direct_owned;
                 let destination = samples.unwrap_or(head);
-                match Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned) {
+                match Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned, zero) {
                     Ok(plane) => planes.push((plane, resolution)),
                     Err(error) if error.kind() == ErrorKind::NoMemory => {
                         *workers = Vec::new();
@@ -755,12 +757,14 @@ impl Components<'_, '_> {
                 continue;
             }
             let rect = component.selected_resolution(self.blocks.res);
-            let destination = self
+            let direct = self
                 .direct
                 .as_deref_mut()
-                .and_then(|planes| planes[index].as_deref_mut())
-                .unwrap_or(head);
-            let mut plane = Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned)?;
+                .and_then(|planes| planes[index].as_deref_mut());
+            let zero = direct.is_some() && self.direct_owned;
+            let destination = direct.unwrap_or(head);
+            let mut plane =
+                Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned, zero)?;
             if u64::from(rect.width()) * u64::from(rect.height()) < TILE_SAMPLE_FLOOR {
                 inverse_component(&mut plane, resolution, data, serial, diagnostics)?;
                 continue;
@@ -914,18 +918,16 @@ impl TileOutput<'_> {
                 };
                 if into_image {
                     if let Some(slot) = selected {
+                        // Sized here; zeroed in `Reconstruction::prepare` (the PlanePrep stage),
+                        // which runs inside the worker jobs on the staged parallel path.
                         let mut plane = core::mem::take(&mut self.image[slot].samples);
                         resize(&mut plane, count)?;
-                        // Owned planes are zeroed here; caller-owned I32 planes are not.
-                        plane.fill(0);
                         taken[index] = Some(plane);
                     }
                     component.samples = 0..0;
                 } else {
+                    // `append_samples` extends the pool with zeros, so the plane is already cleared.
                     component.samples = append_samples(&mut pool.samples, count)?;
-                    if count != 0 {
-                        pool.samples[component.samples.clone()].fill(0);
-                    }
                 }
             }
         }
@@ -1286,16 +1288,21 @@ struct Reconstruction<'a> {
 
 impl<'a> Reconstruction<'a> {
     /// `samples` is this component's destination plane (a pool slice, an image plane or a
-    /// caller-owned plane), already sized; owned planes were zeroed when their storage was assigned.
+    /// caller-owned plane), already sized. `zero` marks decoder-owned direct planes whose
+    /// storage still holds old samples; pool planes are zeroed when appended to the pool.
     fn prepare(
         component: TileComp,
         blocks: blocks::Blocks<'a>,
         samples: &'a mut [i32],
         owned: bool,
+        zero: bool,
     ) -> Result<Self, Error> {
         let finest = component.selected_resolution(blocks.res);
         let count = sample_count(finest.width(), finest.height())?;
         debug_assert_eq!(samples.len(), count);
+        if zero {
+            samples.fill(0);
+        }
         // Caller-owned I32 planes may contain old samples; the block walk covers the plane,
         // writing zeros for blocks with no packet data.
         let known_zero = owned;
