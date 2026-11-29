@@ -274,7 +274,7 @@ impl Workspace {
         &self.slot
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "encode"))]
     pub(crate) fn inactive_plane_capacity_bytes(&self) -> u64 {
         self.image
             .inactive_inline()
@@ -1119,7 +1119,15 @@ impl TileOutput<'_> {
                 };
                 self.written[slot] |= timed!(
                     crate::stage::Stage::Finish,
-                    copy_component(&plane, resolution, finish, &mut self.image[slot], into_image, jobs)
+                    copy_component(
+                        &plane,
+                        resolution,
+                        finish,
+                        &mut self.image[slot],
+                        whole,
+                        into_image,
+                        jobs
+                    )
                 )?;
             }
         }
@@ -1579,6 +1587,7 @@ fn copy_component(
     resolution: u32,
     finish: mct::Finish,
     target: &mut DecodedComponent,
+    whole: bool,
     into_target: bool,
     jobs: Option<Jobs<'_>>,
 ) -> Result<bool, Error> {
@@ -1599,13 +1608,17 @@ fn copy_component(
         return Ok(true);
     }
     if samples.is_empty() {
-        target.samples.clear();
+        // An empty tile component must not discard the shared image plane:
+        // later tiles can still write into it, including at reduced resolutions.
+        if whole {
+            target.samples.clear();
+        }
         return Ok(false);
     }
     let requested = source.selected_resolution(res);
     let actual = res[(source.res.start + resolution.min(source.minimum_num_resolutions - 1)) as usize].rect;
     let stride = requested.width() as usize;
-    if requested.width() == target.info.width && requested.height() == target.info.height {
+    if whole && requested.width() == target.info.width && requested.height() == target.info.height {
         resize_pool(&mut target.samples, samples.len())?;
         target.samples.copy_from_slice(samples);
         finish_whole(&mut target.samples, stride, actual, finish, jobs);
@@ -1692,6 +1705,86 @@ fn no_memory() -> Error {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[test]
+    fn empty_tile_component_preserves_the_assembled_image_plane() {
+        let source = TileComp {
+            minimum_num_resolutions: 1,
+            res: 0..1,
+            ..TileComp::default()
+        };
+        let resolutions = [Resolution {
+            rect: Rect {
+                x0: 2,
+                y0: 0,
+                x1: 4,
+                y1: 2,
+            },
+            ..Resolution::default()
+        }];
+        let empty = CompPlane {
+            comp: &source,
+            res: &resolutions,
+            samples: &[],
+        };
+        let populated = CompPlane {
+            comp: &source,
+            res: &resolutions,
+            samples: &[1, 2, 3, 4],
+        };
+        // Exercise inline and spilled image storage without external test data.
+        for height in [2, 128] {
+            let mut target = DecodedComponent {
+                info: ComponentInfo {
+                    width: 4,
+                    height,
+                    ..ComponentInfo::default()
+                },
+                samples: crate::tile::PlanePool::from_vec(vec![0; 4 * height as usize]),
+                ..DecodedComponent::default()
+            };
+            assert!(
+                !copy_component(
+                    &empty,
+                    0,
+                    mct::Finish::new(8, true, true),
+                    &mut target,
+                    false,
+                    false,
+                    None
+                )
+                .unwrap()
+            );
+            assert_eq!(target.samples.len(), 4 * height as usize);
+            assert!(
+                copy_component(
+                    &populated,
+                    0,
+                    mct::Finish::new(8, true, true),
+                    &mut target,
+                    false,
+                    false,
+                    None
+                )
+                .unwrap()
+            );
+            assert_eq!(&target.samples[..8], &[0, 0, 1, 2, 0, 0, 3, 4]);
+            assert!(target.samples[8..].iter().all(|&sample| sample == 0));
+            assert!(
+                !copy_component(
+                    &empty,
+                    0,
+                    mct::Finish::new(8, true, true),
+                    &mut target,
+                    true,
+                    false,
+                    None
+                )
+                .unwrap()
+            );
+            assert!(target.samples.is_empty());
+        }
+    }
 
     #[derive(Default)]
     struct Host {
