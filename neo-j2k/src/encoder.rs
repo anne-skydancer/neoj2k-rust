@@ -26,7 +26,10 @@ const MAX_LAYERS: usize = 100;
 const MAX_RESOLUTIONS: usize = 13;
 const MAX_BANDS: usize = 3 * MAX_RESOLUTIONS - 2;
 const BLOCK_SIDE: usize = 64;
-const PARALLEL_ENCODE_SAMPLES: u64 = 1 << 16;
+// Multithreaded encode from one 128 x 128 image on (OpenJPEG's threading crossover, so the
+// benchmark measures the same work division); below it, through 64 x 64, executor dispatch is a
+// loss and encode stays on the calling thread.
+const PARALLEL_ENCODE_SAMPLES: u64 = 1 << 14;
 const DEFAULT_COMMENT: &[u8] = b"Created by OpenJPEG version 2.5.4";
 
 /// One eight-bit unsigned plane of a planar input image.

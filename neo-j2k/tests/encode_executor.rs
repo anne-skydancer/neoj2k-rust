@@ -47,6 +47,25 @@ fn view(samples: &[u8], side: usize) -> ImageView<'_> {
 
 #[test]
 fn small_encode_stays_serial() {
+    // Through 64 x 64 the executor is not queried: dispatch is a loss there.
+    let samples = pixels(64);
+    let image = view(&samples, 64);
+    let expected = Encoder::new()
+        .encode(&image, &EncodeParams::default())
+        .unwrap()
+        .to_vec();
+    let host = Host(Pool::new(7));
+    let mut params = EncodeParams::default();
+    params.executor = Some(&host);
+    let actual = Encoder::new().encode(&image, &params).unwrap().to_vec();
+    assert_eq!(actual, expected);
+    assert_eq!(host.0.batches(), 0, "64x64 must not query the executor");
+}
+
+#[test]
+fn encode_threads_from_128x128_on() {
+    // From 128 x 128 on (OpenJPEG's threading crossover) the executor is used, and the
+    // codestream stays byte-identical to the serial one.
     let samples = pixels(128);
     let image = view(&samples, 128);
     let expected = Encoder::new()
@@ -58,7 +77,7 @@ fn small_encode_stays_serial() {
     params.executor = Some(&host);
     let actual = Encoder::new().encode(&image, &params).unwrap().to_vec();
     assert_eq!(actual, expected);
-    assert_eq!(host.0.batches(), 0, "128x128 must not query the executor");
+    assert!(host.0.batches() > 0, "128x128 must use the executor");
 }
 
 #[test]
