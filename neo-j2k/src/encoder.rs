@@ -26,7 +26,9 @@ const MAX_LAYERS: usize = 100;
 const MAX_RESOLUTIONS: usize = 13;
 const MAX_BANDS: usize = 3 * MAX_RESOLUTIONS - 2;
 const BLOCK_SIDE: usize = 64;
-const PARALLEL_ENCODE_SAMPLES: u64 = 1 << 16;
+// Borrow the executor from 16,384 pixels per component (128 x 128 or the same
+// rectangular area). Smaller images stay on the calling thread without querying it.
+const PARALLEL_ENCODE_SAMPLES: u64 = 1 << 14;
 const DEFAULT_COMMENT: &[u8] = b"Created by OpenJPEG version 2.5.4";
 
 /// One eight-bit unsigned plane of a planar input image.
@@ -77,8 +79,9 @@ pub struct EncodeParams<'a> {
     /// OpenJPEG-style `KEY=VALUE` options. The core accepts `PLT=NO`, `TLM=NO`, and `GUARD_BITS=2`.
     /// Options are checked in order after setup and before any output is written. NUL ends an option.
     pub extra_options: Vec<String>,
-    /// A host scheduler for images of at least 256 by 256 samples per component. The encoder
-    /// creates no threads of its own; smaller images remain on the calling thread.
+    /// A host scheduler for images of at least 16,384 samples per component (128 by 128,
+    /// or the same rectangular area). The encoder creates no threads of its own;
+    /// smaller images remain on the calling thread.
     pub executor: Option<&'a dyn Executor>,
 }
 
