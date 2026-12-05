@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 45f2bfeed2cdcd5d1eaa1aeb0a9ff3ae37bcc293 # coordinated decode fixes and forward 9/7 specialization
+          ref: 6d29ec09c2652df794647e59b0f6a7401d8ba31f # neo-j2k PR #42 (A3 sparse RGB decode) on main 4d3ab6b, for validation
           persist-credentials: false
           path: cpp
       - name: C++ toolchain
