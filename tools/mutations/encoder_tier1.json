@@ -62,8 +62,8 @@
  {
   "name": "E2 no visited-bit clear at a column's end (whole stripe)",
   "file": "neo-j2k/src/encoder/tier1.rs",
-  "old": "                self.flags[index] = column_flags & !ALL_PI;\n            }\n        }\n        let rows = partial.len()",
-  "new": "                self.flags[index] = column_flags;\n            }\n        }\n        let rows = partial.len()",
+  "old": "                stripe.here.mid[col].set(column_flags & !ALL_PI);\n            }\n        }\n        let rows = partial.len()",
+  "new": "                stripe.here.mid[col].set(column_flags);\n            }\n        }\n        let rows = partial.len()",
   "tests": [
    "encoder::tier1::differential::cleanup_blocks_encode_as_the_cpp_does"
   ],
@@ -82,8 +82,8 @@
  {
   "name": "E2 partial stripe: no visited-bit clear",
   "file": "neo-j2k/src/encoder/tier1.rs",
-  "old": "self.flags[index] = column_flags & !real_pi;\n            }\n        }\n        let kept",
-  "new": "self.flags[index] = column_flags;\n            }\n        }\n        let kept",
+  "old": "stripe.here.mid[col].set(column_flags & !real_pi);\n            }\n        }\n        let kept",
+  "new": "stripe.here.mid[col].set(column_flags);\n            }\n        }\n        let kept",
   "tests": [
    "encoder::tier1::differential::cleanup_blocks_encode_as_the_cpp_does"
   ],
@@ -192,8 +192,8 @@
  {
   "name": "E3 mu not set (whole and partial)",
   "file": "neo-j2k/src/encoder/tier1.rs",
-  "old": "self.flags[index] = flags | (eligible << 16);",
-  "new": "self.flags[index] = flags;",
+  "old": "*slot = flags | (eligible << 16);",
+  "new": "*slot = flags;",
   "tests": [
    "encoder::tier1::differential::refinement_blocks_encode_as_the_cpp_does"
   ],
