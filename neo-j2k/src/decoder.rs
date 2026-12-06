@@ -348,7 +348,7 @@ struct HeaderState {
     main: MainHeader,
     jp2: Option<Jp2Header>,
     info: Info,
-    prefix: Vec<u8>,
+    prefix: crate::tile::PoolVec<u8, 192>,
     limits: Limits,
     reduce: u32,
     estimate: Option<(u32, u64)>,
@@ -461,6 +461,7 @@ impl<'decoder> DecodeStream<'decoder, '_> {
 
 impl Decoder {
     /// Creates a decoder. The header is read on the first request.
+    #[inline]
     #[must_use]
     pub fn new(config: DecoderConfig) -> Self {
         Self {
@@ -788,11 +789,10 @@ impl Decoder {
             .array(CType::ImageComp, count)
             .map_err(|error| Error::static_message(error.kind(), "Not enough memory for the image header\n"))?;
 
-        let (mut components, mut prefix) = self
-            .header
-            .take()
-            .filter(|_| retain_buffers)
-            .map_or_else(|| (Vec::new(), Vec::new()), |old| (old.info.components, old.prefix));
+        let (mut components, mut prefix) = self.header.take().filter(|_| retain_buffers).map_or_else(
+            || (Vec::new(), crate::tile::PoolVec::default()),
+            |old| (old.info.components, old.prefix),
+        );
         components.clear();
         components
             .try_reserve_exact(count)

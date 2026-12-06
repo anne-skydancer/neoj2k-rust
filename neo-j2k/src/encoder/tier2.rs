@@ -8,11 +8,41 @@
 
 use crate::{Error, ErrorKind};
 
-use super::{Band, Block, Pass, TileLayout, memory_error, resize_with};
+use super::{Band, Pass, TileLayout, memory_error, resize_with};
 
 mod coding;
 
 use coding::{Bio, TagTree};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BlockSlice {
+    pub(super) numbps: u32,
+    pub(super) data_start: u32,
+    pub(super) data_len: u32,
+    pub(super) pass_start: u32,
+    pub(super) pass_len: u32,
+}
+
+impl BlockSlice {
+    #[inline(always)]
+    fn passes(self, all_passes: &[Pass]) -> &[Pass] {
+        let start = self.pass_start as usize;
+        &all_passes[start..start + self.pass_len as usize]
+    }
+
+    #[inline(always)]
+    fn data(self, all_data: &[u8]) -> &[u8] {
+        let start = self.data_start as usize;
+        &all_data[start..start + self.data_len as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BlockArena<'a> {
+    pub(super) blocks: &'a [BlockSlice],
+    pub(super) data: &'a [u8],
+    pub(super) passes: &'a [Pass],
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Layer {
@@ -44,7 +74,7 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
-    fn prepare(&mut self, layout: &TileLayout, blocks: &[Block], count: usize) -> Result<(), Error> {
+    fn prepare(&mut self, layout: &TileLayout, blocks: &[BlockSlice], count: usize) -> Result<(), Error> {
         let layers = blocks.len().checked_mul(count).ok_or_else(memory_error)?;
         resize_with(&mut self.layers, layers, Layer::default)?;
         self.layers.fill(Layer::default());
@@ -63,18 +93,20 @@ impl Workspace {
         clippy::float_equality_without_abs,
         reason = "OpenJPEG accepts all slopes above the threshold"
     )]
-    fn layer(&mut self, layer: usize, blocks: &[Block], threshold: f64, commit: bool) -> bool {
+    fn layer(&mut self, layer: usize, arena: BlockArena<'_>, threshold: f64, commit: bool) -> bool {
+        let blocks = arena.blocks;
         let start = layer * blocks.len();
         let layers = &mut self.layers[start..start + blocks.len()];
         let mut same = true;
         for ((block, state), layer) in blocks.iter().zip(&mut self.blocks).zip(layers) {
+            let block_passes = block.passes(arena.passes);
             let assigned = state.assigned;
             let mut end = assigned;
             if threshold < 0.0 {
-                end = block.passes.len();
+                end = block_passes.len();
             } else {
-                for (index, pass) in block.passes.iter().enumerate().skip(assigned) {
-                    let previous = end.checked_sub(1).map(|previous| &block.passes[previous]);
+                for (index, pass) in block_passes.iter().enumerate().skip(assigned) {
+                    let previous = end.checked_sub(1).map(|previous| &block_passes[previous]);
                     let rate = pass.rate.wrapping_sub(previous.map_or(0, |previous| previous.rate));
                     let distortion = pass.distortion_dec - previous.map_or(0.0, |previous| previous.distortion_dec);
                     if rate == 0 {
@@ -92,8 +124,8 @@ impl Workspace {
             if count != 0 {
                 layer.start = assigned
                     .checked_sub(1)
-                    .map_or(0, |index| byte_count(block.passes[index].rate));
-                layer.end = byte_count(block.passes[end - 1].rate);
+                    .map_or(0, |index| byte_count(block_passes[index].rate));
+                layer.end = byte_count(block_passes[end - 1].rate);
                 if commit {
                     state.assigned = end;
                 }
@@ -105,11 +137,12 @@ impl Workspace {
     fn write(
         &mut self,
         layout: &TileLayout,
-        blocks: &[Block],
+        arena: BlockArena<'_>,
         layers: usize,
         dest: &mut [u8],
         final_pass: bool,
     ) -> Result<usize, Error> {
+        let blocks = arena.blocks;
         let mut written = 0;
         for resolution in 0..layout.resolutions {
             for layer in 0..layers {
@@ -125,7 +158,7 @@ impl Workspace {
                         bands,
                         tags: &mut self.bands[offset..offset + bands.len()],
                         block_states: &mut self.blocks,
-                        blocks,
+                        arena,
                         layers,
                     };
                     written += packet.encode(&mut dest[written..], final_pass)?;
@@ -144,12 +177,12 @@ fn byte_count(rate: u32) -> usize {
     usize::try_from(rate).expect("the encoder's byte count fits usize")
 }
 
-fn min_max_slope(blocks: &[Block]) -> (f64, f64) {
+fn min_max_slope(arena: BlockArena<'_>) -> (f64, f64) {
     let mut min = f64::MAX;
     let mut max = 0.0;
-    for block in blocks {
+    for block in arena.blocks {
         let (mut previous_rate, mut previous_distortion) = (0, 0.0);
-        for pass in &block.passes {
+        for pass in block.passes(arena.passes) {
             let rate = pass.rate.wrapping_sub(previous_rate).cast_signed();
             let distortion = pass.distortion_dec - previous_distortion;
             previous_rate = pass.rate;
@@ -184,8 +217,20 @@ pub(super) fn takes_all_passes(rates: &[f32]) -> bool {
     rates.iter().all(|&rate| rate == 0.0)
 }
 
-fn allocate_rates(workspace: &mut Workspace, layout: &TileLayout, blocks: &[Block], rates: &[f32], dest: &mut [u8]) {
-    let (min, max) = min_max_slope(blocks);
+fn allocate_rates(
+    workspace: &mut Workspace,
+    layout: &TileLayout,
+    arena: BlockArena<'_>,
+    rates: &[f32],
+    dest: &mut [u8],
+) {
+    if takes_all_passes(rates) {
+        for (layer, _) in rates.iter().enumerate() {
+            workspace.layer(layer, arena, -1.0, true);
+        }
+        return;
+    }
+    let (min, max) = min_max_slope(arena);
     for (layer, &rate) in rates.iter().enumerate() {
         let good_threshold = if rate > 0.0 {
             let (mut lo, mut hi) = (min, max);
@@ -198,12 +243,12 @@ fn allocate_rates(workspace: &mut Workspace, layout: &TileLayout, blocks: &[Bloc
                     break;
                 }
                 threshold = next;
-                let same = workspace.layer(layer, blocks, threshold, false) && iteration != 0;
+                let same = workspace.layer(layer, arena, threshold, false) && iteration != 0;
                 let fits = if same {
                     last_ok
                 } else {
                     workspace
-                        .write(layout, blocks, layer + 1, &mut dest[..max_len], false)
+                        .write(layout, arena, layer + 1, &mut dest[..max_len], false)
                         .is_ok()
                 };
                 last_ok = fits;
@@ -222,7 +267,7 @@ fn allocate_rates(workspace: &mut Workspace, layout: &TileLayout, blocks: &[Bloc
         } else {
             -1.0
         };
-        workspace.layer(layer, blocks, good_threshold, true);
+        workspace.layer(layer, arena, good_threshold, true);
     }
 }
 
@@ -231,13 +276,13 @@ fn allocate_rates(workspace: &mut Workspace, layout: &TileLayout, blocks: &[Bloc
 pub(super) fn encode_packets(
     workspace: &mut Workspace,
     layout: &TileLayout,
-    blocks: &[Block],
+    arena: BlockArena<'_>,
     rates: &[f32],
     dest: &mut [u8],
 ) -> Result<usize, Error> {
-    workspace.prepare(layout, blocks, rates.len())?;
-    allocate_rates(workspace, layout, blocks, rates, dest);
-    workspace.write(layout, blocks, rates.len(), dest, true)
+    workspace.prepare(layout, arena.blocks, rates.len())?;
+    allocate_rates(workspace, layout, arena, rates, dest);
+    workspace.write(layout, arena, rates.len(), dest, true)
 }
 
 struct Packet<'a> {
@@ -247,7 +292,7 @@ struct Packet<'a> {
     bands: &'a [Band],
     tags: &'a mut [BandState],
     block_states: &'a mut [BlockState],
-    blocks: &'a [Block],
+    arena: BlockArena<'a>,
     layers: &'a [Layer],
 }
 
@@ -258,7 +303,7 @@ impl Packet<'_> {
             tags.bitplanes.reset();
             for (leaf, index) in band.blocks.clone().enumerate() {
                 self.block_states[index].emitted = 0;
-                let numbps = self.blocks[index].numbps;
+                let numbps = self.arena.blocks[index].numbps;
                 let bitplanes = numbps.cast_signed();
                 if band.numbps < bitplanes {
                     return Err(Error::new(
@@ -308,7 +353,7 @@ impl Packet<'_> {
                 }
                 bio.passes(u32::try_from(count).map_err(|_| limiting_error())?);
                 let first = state.emitted;
-                let passes = &self.blocks[index].passes[first..first + count];
+                let passes = &self.arena.blocks[index].passes(self.arena.passes)[first..first + count];
                 let increment = segment_lengths(passes)
                     .map(|(length, passes)| {
                         let want = signed_log2(length) + 1;
@@ -344,7 +389,8 @@ impl Packet<'_> {
                     return Err(limiting_error());
                 }
                 if final_pass {
-                    dest[written..written + length].copy_from_slice(&self.blocks[index].data[layer.start..layer.end]);
+                    let block_data = self.arena.blocks[index].data(self.arena.data);
+                    dest[written..written + length].copy_from_slice(&block_data[layer.start..layer.end]);
                 }
                 self.block_states[index].emitted += layer.passes;
                 written += length;
@@ -395,29 +441,40 @@ mod tests {
                 height: 2,
                 step_size: 1.0,
             }],
+            max_block_samples: 4,
+            max_block_flags: 12,
         }
     }
 
     #[test]
     fn lossless_packet_and_later_empty_layer_match_the_packet_codes() {
         let layout = sample_layout();
-        let blocks = [Block {
-            numbps: 8,
-            data: vec![0xaa, 0xbb],
-            passes: vec![Pass {
-                rate: 2,
-                len: 2,
-                distortion_dec: 6.0,
-                terminated: true,
-            }],
+        let data = [0xaa, 0xbb];
+        let passes = [Pass {
+            rate: 2,
+            len: 2,
+            distortion_dec: 6.0,
+            terminated: true,
         }];
+        let blocks = [BlockSlice {
+            numbps: 8,
+            data_start: 0,
+            data_len: 2,
+            pass_start: 0,
+            pass_len: 1,
+        }];
+        let arena = BlockArena {
+            blocks: &blocks,
+            data: &data,
+            passes: &passes,
+        };
         let mut workspace = Workspace::default();
         let mut output = [0; 4];
-        let n = encode_packets(&mut workspace, &layout, &blocks, &[0.0, 0.0], &mut output).unwrap();
+        let n = encode_packets(&mut workspace, &layout, arena, &[0.0, 0.0], &mut output).unwrap();
         assert_eq!(n, 4);
         assert_eq!(output, [0xe2, 0xaa, 0xbb, 0x80]);
 
-        let error = encode_packets(&mut workspace, &layout, &blocks, &[0.0], &mut output[..2]).unwrap_err();
+        let error = encode_packets(&mut workspace, &layout, arena, &[0.0], &mut output[..2]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Limit);
         assert!(
             error
@@ -443,27 +500,36 @@ mod tests {
     #[test]
     fn rate_search_rounds_up_the_byte_target_and_preserves_the_remaining_pass() {
         let layout = sample_layout();
-        let blocks = [Block {
+        let data: Vec<u8> = (0x11..=0x1a).collect();
+        let passes = [
+            Pass {
+                rate: 2,
+                len: 2,
+                distortion_dec: 10.0,
+                terminated: false,
+            },
+            Pass {
+                rate: 10,
+                len: 8,
+                distortion_dec: 11.0,
+                terminated: true,
+            },
+        ];
+        let blocks = [BlockSlice {
             numbps: 8,
-            data: (0x11..=0x1a).collect(),
-            passes: vec![
-                Pass {
-                    rate: 2,
-                    len: 2,
-                    distortion_dec: 10.0,
-                    terminated: false,
-                },
-                Pass {
-                    rate: 10,
-                    len: 8,
-                    distortion_dec: 11.0,
-                    terminated: true,
-                },
-            ],
+            data_start: 0,
+            data_len: 10,
+            pass_start: 0,
+            pass_len: 2,
         }];
+        let arena = BlockArena {
+            blocks: &blocks,
+            data: &data,
+            passes: &passes,
+        };
         let mut workspace = Workspace::default();
         let mut output = [0; 20];
-        let n = encode_packets(&mut workspace, &layout, &blocks, &[2.1, 0.0], &mut output).unwrap();
+        let n = encode_packets(&mut workspace, &layout, arena, &[2.1, 0.0], &mut output).unwrap();
         assert_eq!(
             &output[..n],
             [

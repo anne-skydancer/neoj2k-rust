@@ -128,19 +128,45 @@ pub struct Encoder {
 #[derive(Debug, Default)]
 struct EncodingBuffers {
     layout: TileLayout,
-    blocks: Vec<Block>,
+    blocks: Vec<tier2::BlockSlice>,
+    block_data: Vec<u8>,
+    block_passes: Vec<Pass>,
     block_jobs: Vec<BlockJob>,
     samples: Vec<i32>,
     wavelet_line: Vec<i32>,
     wavelet_lines: Vec<Vec<i32>>,
+    zigzag: crate::tile::PoolVec<i32, 64>,
     output: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct EncodeWorker {
     tier1: tier1::Workspace,
     zigzag: Vec<i32>,
-    error: Option<Error>,
+    result: Result<(u32, usize), Error>,
+}
+
+impl Default for EncodeWorker {
+    fn default() -> Self {
+        Self {
+            tier1: tier1::Workspace::default(),
+            zigzag: Vec::new(),
+            result: Ok((0, 0)),
+        }
+    }
+}
+
+struct BlockSink<'a> {
+    block_data: &'a mut Vec<u8>,
+    block_passes: &'a mut Vec<Pass>,
+    slot: &'a mut tier2::BlockSlice,
+}
+
+impl BlockSink<'_> {
+    #[inline]
+    fn commit(self, numbps: u32, bytes: &[u8], passes: &[Pass]) -> Result<(), Error> {
+        EncodingBuffers::append_encoded_block(self.block_data, self.block_passes, self.slot, numbps, bytes, passes)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,22 +304,21 @@ impl Encoder {
                 .encode_blocks_parallel(&settings, jobs, &mut self.tier1_workers)?;
         } else {
             let code_blocks = &mut self.tier1;
-            let encode = if settings.all_passes {
-                tier1::encode_all_passes
-            } else {
-                tier1::encode
-            };
+            code_blocks.prepare_for_tile(
+                self.buffers.layout.max_block_samples,
+                self.buffers.layout.max_block_flags,
+            )?;
+            let all_passes = settings.all_passes;
             self.buffers
-                .encode_blocks(&settings, |samples, width, height, params, block| {
-                    encode(code_blocks, samples, width, height, params, block)
+                .encode_blocks(&settings, |samples, width, height, params, sink| {
+                    let (numbps, len) = tier1::encode_raw(code_blocks, samples, width, height, params, all_passes)?;
+                    sink.commit(numbps, code_blocks.encoded_bytes(len), code_blocks.encoded_passes())
                 })?;
         }
         let packets = &mut self.tier2;
-        let output = self
-            .buffers
-            .finish_packets(&settings, |layout, blocks, rates, output| {
-                tier2::encode_packets(packets, layout, blocks, rates, output)
-            })?;
+        let output = self.buffers.finish_packets(&settings, |layout, arena, rates, output| {
+            tier2::encode_packets(packets, layout, arena, rates, output)
+        })?;
         write(EncodePart::Tile, &output[..output.len() - 2])?;
         write(EncodePart::End, output)
     }
@@ -351,8 +376,24 @@ impl EncodingBuffers {
             }
         }
         let count = self.layout.reset(&settings)?;
-        resize_with(&mut self.blocks, count, Block::default)?;
-        self.reset_block_jobs(&settings, count)?;
+        resize_with(&mut self.blocks, count, tier2::BlockSlice::default)?;
+        self.block_data.clear();
+        self.block_passes.clear();
+        let initial_bytes = count.saturating_mul(64).min(settings.tile_capacity);
+        if self.block_data.capacity() < initial_bytes {
+            self.block_data
+                .try_reserve(initial_bytes - self.block_data.len())
+                .map_err(|_| memory_error())?;
+        }
+        let initial_passes = count.saturating_mul(12);
+        if self.block_passes.capacity() < initial_passes {
+            self.block_passes
+                .try_reserve(initial_passes - self.block_passes.len())
+                .map_err(|_| memory_error())?;
+        }
+        if jobs.is_some() {
+            self.reset_block_jobs(&settings, count)?;
+        }
 
         self.output.clear();
         self.output
@@ -362,12 +403,48 @@ impl EncodingBuffers {
         Ok(settings)
     }
 
+    fn append_encoded_block(
+        block_data: &mut Vec<u8>,
+        block_passes: &mut Vec<Pass>,
+        slot: &mut tier2::BlockSlice,
+        numbps: u32,
+        bytes: &[u8],
+        passes: &[Pass],
+    ) -> Result<(), Error> {
+        let data_start = u32::try_from(block_data.len()).map_err(|_| memory_error())?;
+        let data_len = u32::try_from(bytes.len()).map_err(|_| memory_error())?;
+        let pass_start = u32::try_from(block_passes.len()).map_err(|_| memory_error())?;
+        let pass_len = u32::try_from(passes.len()).map_err(|_| memory_error())?;
+        if !bytes.is_empty() {
+            block_data.try_reserve(bytes.len()).map_err(|_| memory_error())?;
+            block_data.extend_from_slice(bytes);
+        }
+        if !passes.is_empty() {
+            block_passes.try_reserve(passes.len()).map_err(|_| memory_error())?;
+            block_passes.extend_from_slice(passes);
+        }
+        *slot = tier2::BlockSlice {
+            numbps,
+            data_start,
+            data_len,
+            pass_start,
+            pass_len,
+        };
+        Ok(())
+    }
+
     fn encode_blocks(
         &mut self,
         settings: &Settings<'_>,
-        mut encode_block: impl FnMut(&[i32], usize, usize, T1Params, &mut Block) -> Result<(), Error>,
+        mut encode_block: impl FnMut(&[i32], usize, usize, T1Params, BlockSink<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut zigzag = [0; BLOCK_SIDE * BLOCK_SIDE];
+        let max_samples = self.layout.max_block_samples;
+        if self.zigzag.len() < max_samples {
+            self.zigzag
+                .try_reserve_exact(max_samples - self.zigzag.len())
+                .map_err(|_| memory_error())?;
+            self.zigzag.resize(max_samples, 0);
+        }
         let stride = settings.width;
         for (component, plane) in self.samples.chunks_exact(stride * settings.height).enumerate() {
             for resolution in 0..settings.resolutions {
@@ -381,15 +458,20 @@ impl EncodingBuffers {
                         step_size: band.step_size,
                         mct: settings.mct,
                     };
-                    for (index, block) in self.blocks[band.blocks.clone()].iter_mut().enumerate() {
+                    for (index, slot) in self.blocks[band.blocks.clone()].iter_mut().enumerate() {
                         let x = (index % band.block_columns) * BLOCK_SIDE;
                         let y = (index / band.block_columns) * BLOCK_SIDE;
                         let width = BLOCK_SIDE.min(band.width - x);
                         let height = BLOCK_SIDE.min(band.height - y);
                         let start = (band.y + y) * stride + band.x + x;
-                        let zigzag = &mut zigzag[..width * height];
+                        let zigzag = &mut self.zigzag[..width * height];
                         gather_samples(&plane[start..], stride, width, height, params, zigzag);
-                        encode_block(zigzag, width, height, params, block)?;
+                        let sink = BlockSink {
+                            block_data: &mut self.block_data,
+                            block_passes: &mut self.block_passes,
+                            slot,
+                        };
+                        encode_block(zigzag, width, height, params, sink)?;
                     }
                 }
             }
@@ -405,28 +487,26 @@ impl EncodingBuffers {
     ) -> Result<(), Error> {
         let width = jobs.width();
         resize_with(workers, width, EncodeWorker::default)?;
+        let max_samples = self.layout.max_block_samples;
+        let max_flags = self.layout.max_block_flags;
         for worker in &mut *workers {
-            resize_with(&mut worker.zigzag, BLOCK_SIDE * BLOCK_SIDE, || 0)?;
+            resize_with(&mut worker.zigzag, max_samples, || 0)?;
+            worker.tier1.prepare_for_tile(max_samples, max_flags)?;
         }
 
-        let encode = if settings.all_passes {
-            tier1::encode_all_passes
-        } else {
-            tier1::encode
-        };
+        let all_passes = settings.all_passes;
         let samples = &self.samples;
         let blocks = &mut self.blocks;
+        let block_data = &mut self.block_data;
+        let block_passes = &mut self.block_passes;
         let block_jobs = &self.block_jobs;
         for (batch, descriptors) in blocks.chunks_mut(width).zip(block_jobs.chunks(width)) {
             let active = batch.len();
             for worker in &mut workers[..active] {
-                worker.error = None;
+                worker.result = Ok((0, 0));
             }
-            let parts = workers[..active]
-                .iter_mut()
-                .zip(batch.iter_mut())
-                .zip(descriptors.iter().copied());
-            jobs.run(parts, |((worker, block), descriptor)| {
+            let parts = workers[..active].iter_mut().zip(descriptors.iter().copied());
+            jobs.run(parts, |(worker, descriptor)| {
                 let zigzag = &mut worker.zigzag[..descriptor.width * descriptor.height];
                 gather_samples(
                     &samples[descriptor.sample_start..],
@@ -436,21 +516,26 @@ impl EncodingBuffers {
                     descriptor.params,
                     zigzag,
                 );
-                worker.error = encode(
+                worker.result = tier1::encode_raw(
                     &mut worker.tier1,
                     zigzag,
                     descriptor.width,
                     descriptor.height,
                     descriptor.params,
-                    block,
-                )
-                .err();
+                    all_passes,
+                );
             });
-            // Report the first failure in code-block order, independent of scheduling.
-            for worker in &mut workers[..active] {
-                if let Some(error) = worker.error.take() {
-                    return Err(error);
-                }
+            // Report the first failure and commit blocks in code-block order, independent of scheduling.
+            for (worker, slot) in workers[..active].iter_mut().zip(batch.iter_mut()) {
+                let (numbps, len) = core::mem::replace(&mut worker.result, Ok((0, 0)))?;
+                Self::append_encoded_block(
+                    block_data,
+                    block_passes,
+                    slot,
+                    numbps,
+                    worker.tier1.encoded_bytes(len),
+                    worker.tier1.encoded_passes(),
+                )?;
             }
         }
         Ok(())
@@ -495,14 +580,19 @@ impl EncodingBuffers {
     fn finish_packets(
         &mut self,
         settings: &Settings<'_>,
-        encode_packets: impl FnOnce(&TileLayout, &[Block], &[f32], &mut [u8]) -> Result<usize, Error>,
+        encode_packets: impl FnOnce(&TileLayout, tier2::BlockArena<'_>, &[f32], &mut [u8]) -> Result<usize, Error>,
     ) -> Result<&[u8], Error> {
         let tile_start = self.output.len();
         let tile_end = tile_start + settings.tile_capacity;
         self.output.resize(tile_end, 0);
         let packets_start = tile_start + 14;
         let packets = &mut self.output[packets_start..tile_end - 2];
-        let len = encode_packets(&self.layout, &self.blocks, &settings.rates[..settings.layers], packets)?;
+        let arena = tier2::BlockArena {
+            blocks: &self.blocks,
+            data: &self.block_data,
+            passes: &self.block_passes,
+        };
+        let len = encode_packets(&self.layout, arena, &settings.rates[..settings.layers], packets)?;
         if len > packets.len() {
             return Err(Error::new(ErrorKind::Limit, "Cannot encode tile\n"));
         }
@@ -549,6 +639,80 @@ impl ImageView<'_> {
 
     fn copy_samples(&self, settings: &Settings<'_>, target: &mut [i32]) {
         let size = settings.width * settings.height;
+        let reversible = settings.reversible;
+        let shift_rev = |b: u8| i32::from(b) - 128;
+        let shift_irrev = |b: u8| wavelet::to_sample(f32::from(i16::from(b) - 128));
+        if let ImageSamples::Interleaved {
+            samples, row_stride, ..
+        } = self.samples
+        {
+            if settings.components == 3 {
+                let (p0, rest) = target.split_at_mut(size);
+                let (p1, rest) = rest.split_at_mut(size);
+                let (p2, _) = rest.split_at_mut(size);
+                let row_bytes = settings.width * 3;
+                for ((y, r0), (r1, r2)) in p0.chunks_exact_mut(settings.width).enumerate().zip(
+                    p1.chunks_exact_mut(settings.width)
+                        .zip(p2.chunks_exact_mut(settings.width)),
+                ) {
+                    let row_number = if self.flip_vertical { settings.height - 1 - y } else { y };
+                    let src = &samples[row_number * row_stride..][..row_bytes];
+                    if reversible {
+                        for ((rgb, o0), (o1, o2)) in src.as_chunks::<3>().0.iter().zip(r0).zip(r1.iter_mut().zip(r2)) {
+                            *o0 = shift_rev(rgb[0]);
+                            *o1 = shift_rev(rgb[1]);
+                            *o2 = shift_rev(rgb[2]);
+                        }
+                    } else {
+                        for ((rgb, o0), (o1, o2)) in src.as_chunks::<3>().0.iter().zip(r0).zip(r1.iter_mut().zip(r2)) {
+                            *o0 = shift_irrev(rgb[0]);
+                            *o1 = shift_irrev(rgb[1]);
+                            *o2 = shift_irrev(rgb[2]);
+                        }
+                    }
+                }
+                return;
+            }
+            if settings.components == 4 {
+                let (p0, rest) = target.split_at_mut(size);
+                let (p1, rest) = rest.split_at_mut(size);
+                let (p2, rest) = rest.split_at_mut(size);
+                let (p3, _) = rest.split_at_mut(size);
+                let row_bytes = settings.width * 4;
+                for (((y, r0), r1), (r2, r3)) in p0
+                    .chunks_exact_mut(settings.width)
+                    .enumerate()
+                    .zip(p1.chunks_exact_mut(settings.width))
+                    .zip(
+                        p2.chunks_exact_mut(settings.width)
+                            .zip(p3.chunks_exact_mut(settings.width)),
+                    )
+                {
+                    let row_number = if self.flip_vertical { settings.height - 1 - y } else { y };
+                    let src = &samples[row_number * row_stride..][..row_bytes];
+                    if reversible {
+                        for (((rgba, o0), o1), (o2, o3)) in
+                            src.as_chunks::<4>().0.iter().zip(r0).zip(r1).zip(r2.iter_mut().zip(r3))
+                        {
+                            *o0 = shift_rev(rgba[0]);
+                            *o1 = shift_rev(rgba[1]);
+                            *o2 = shift_rev(rgba[2]);
+                            *o3 = shift_rev(rgba[3]);
+                        }
+                    } else {
+                        for (((rgba, o0), o1), (o2, o3)) in
+                            src.as_chunks::<4>().0.iter().zip(r0).zip(r1).zip(r2.iter_mut().zip(r3))
+                        {
+                            *o0 = shift_irrev(rgba[0]);
+                            *o1 = shift_irrev(rgba[1]);
+                            *o2 = shift_irrev(rgba[2]);
+                            *o3 = shift_irrev(rgba[3]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         for (component, plane) in target.chunks_exact_mut(size).enumerate() {
             let (data, stride, step, shift) = match self.samples {
                 ImageSamples::Interleaved {
@@ -556,11 +720,27 @@ impl ImageView<'_> {
                 } => (samples, row_stride, settings.components, component),
                 ImageSamples::Planar(planes) => (planes[component].samples, planes[component].row_stride, 1, 0),
             };
-            for (y, row) in plane.chunks_exact_mut(settings.width).enumerate() {
-                let row_number = if self.flip_vertical { settings.height - 1 - y } else { y };
-                let start = row_number * stride + shift;
-                for (x, out) in row.iter_mut().enumerate() {
-                    *out = wavelet::shift_sample(data[start + x * step], settings.reversible);
+            if step == 1 {
+                for (y, row) in plane.chunks_exact_mut(settings.width).enumerate() {
+                    let row_number = if self.flip_vertical { settings.height - 1 - y } else { y };
+                    let src = &data[row_number * stride..][..settings.width];
+                    if reversible {
+                        for (&byte, out) in src.iter().zip(row) {
+                            *out = shift_rev(byte);
+                        }
+                    } else {
+                        for (&byte, out) in src.iter().zip(row) {
+                            *out = shift_irrev(byte);
+                        }
+                    }
+                }
+            } else {
+                for (y, row) in plane.chunks_exact_mut(settings.width).enumerate() {
+                    let row_number = if self.flip_vertical { settings.height - 1 - y } else { y };
+                    let start = row_number * stride + shift;
+                    for (x, out) in row.iter_mut().enumerate() {
+                        *out = wavelet::shift_sample(data[start + x * step], reversible);
+                    }
                 }
             }
         }
@@ -873,6 +1053,8 @@ pub(super) struct TileLayout {
     pub(super) components: usize,
     pub(super) resolutions: usize,
     bands: Vec<Band>,
+    pub(super) max_block_samples: usize,
+    pub(super) max_block_flags: usize,
 }
 
 #[derive(Debug)]
@@ -908,6 +1090,8 @@ impl TileLayout {
             .try_reserve_exact(self.components * (3 * self.resolutions - 2))
             .map_err(|_| memory_error())?;
         let mut blocks = 0;
+        let mut max_samples = 0;
+        let mut max_flags = 0;
         for _ in 0..self.components {
             let mut step = settings.steps.iter();
             for res in 0..self.resolutions {
@@ -921,6 +1105,12 @@ impl TileLayout {
                     let block_columns = width.div_ceil(BLOCK_SIDE);
                     let block_rows = height.div_ceil(BLOCK_SIDE);
                     let count = block_columns * block_rows;
+                    if count > 0 {
+                        let bw = width.min(BLOCK_SIDE);
+                        let bh = height.min(BLOCK_SIDE);
+                        max_samples = max_samples.max(bw * bh);
+                        max_flags = max_flags.max((bw + 2) * (bh.div_ceil(4) + 2));
+                    }
                     let quant = *step.next().expect("one step per coder band");
                     self.bands.push(Band {
                         orientation,
@@ -938,6 +1128,8 @@ impl TileLayout {
                 }
             }
         }
+        self.max_block_samples = max_samples;
+        self.max_block_flags = max_flags;
         Ok(blocks)
     }
 }
@@ -952,6 +1144,7 @@ fn band_axis(length: usize, high: bool, split: bool) -> (usize, usize) {
     }
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 #[derive(Debug, Default)]
 pub(super) struct Block {
     pub(super) numbps: u32,
@@ -1014,12 +1207,33 @@ fn gather_with(
     convert_four: impl Fn([i32; 4]) -> [i32; 4],
 ) {
     let (whole, tail) = dst.split_at_mut(height / 4 * 4 * width);
+    let cols4 = width / 4;
     for (stripe, out) in whole.chunks_exact_mut(4 * width).enumerate() {
         let top = stripe * 4 * stride;
         let row = |index: usize| &plane[top + index * stride..][..width];
-        let rows = row(0).iter().zip(row(1)).zip(row(2)).zip(row(3));
-        for (out, (((&a, &b), &c), &d)) in out.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
-            *out = convert_four([a, b, c, d]);
+        let (r0_4, r0_rem) = row(0).as_chunks::<4>();
+        let (r1_4, r1_rem) = row(1).as_chunks::<4>();
+        let (r2_4, r2_rem) = row(2).as_chunks::<4>();
+        let (r3_4, r3_rem) = row(3).as_chunks::<4>();
+        let (out_16, out_rem) = out.split_at_mut(cols4 * 16);
+        for (dst16, (((&c0, &c1), &c2), &c3)) in out_16
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(r0_4.iter().zip(r1_4).zip(r2_4).zip(r3_4))
+        {
+            let q0 = convert_four(c0);
+            let q1 = convert_four(c1);
+            let q2 = convert_four(c2);
+            let q3 = convert_four(c3);
+            *dst16 = [
+                q0[0], q1[0], q2[0], q3[0], q0[1], q1[1], q2[1], q3[1], q0[2], q1[2], q2[2], q3[2], q0[3], q1[3],
+                q2[3], q3[3],
+            ];
+        }
+        let rows_rem = r0_rem.iter().zip(r1_rem).zip(r2_rem).zip(r3_rem);
+        for (out4, (((&a, &b), &c), &d)) in out_rem.as_chunks_mut::<4>().0.iter_mut().zip(rows_rem) {
+            *out4 = convert_four([a, b, c, d]);
         }
     }
     let rows = height % 4;

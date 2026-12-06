@@ -86,7 +86,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 6d29ec09c2652df794647e59b0f6a7401d8ba31f # neo-j2k PR #42 (A3 sparse RGB decode) on main 4d3ab6b, for validation
+          ref: 0faa807285a71129c3f97069e13895ea9f9cb4eb # neo-j2k PR #44 (encode and decode hot-path parity) on main 0b5283d, for validation
           persist-credentials: false
           path: cpp
       - name: C++ toolchain
@@ -171,7 +171,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 6d29ec09c2652df794647e59b0f6a7401d8ba31f # neo-j2k PR #42 (A3 sparse RGB decode) on main 4d3ab6b, for validation
+          ref: 0faa807285a71129c3f97069e13895ea9f9cb4eb # neo-j2k PR #44 (encode and decode hot-path parity) on main 0b5283d, for validation
           persist-credentials: false
           path: cpp
       - name: C++ toolchain
@@ -206,7 +206,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 6d29ec09c2652df794647e59b0f6a7401d8ba31f # neo-j2k PR #42 (A3 sparse RGB decode) on main 4d3ab6b, for validation
+          ref: 0faa807285a71129c3f97069e13895ea9f9cb4eb # neo-j2k PR #44 (encode and decode hot-path parity) on main 0b5283d, for validation
           persist-credentials: false
           path: cpp
       - name: Toolchain

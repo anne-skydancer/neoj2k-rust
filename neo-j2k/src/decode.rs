@@ -894,7 +894,7 @@ impl TileOutput<'_> {
         if caller_direct {
             // The destination replaces both usual locations for this tile's sample storage.
             for &slot in self.slot.iter().flatten() {
-                self.image[slot].samples = crate::tile::PlanePool::default();
+                self.image[slot].samples.release();
             }
         }
         let slot_dims: [Option<(u32, u32)>; 3] = core::array::from_fn(|index| {
