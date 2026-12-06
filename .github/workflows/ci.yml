@@ -242,7 +242,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 0faa807285a71129c3f97069e13895ea9f9cb4eb # neo-j2k PR #44 (encode and decode hot-path parity) on main 0b5283d, for validation
+          ref: 90ff1d21abac019745ea4fb7d8d985fa399f0354 # neo-j2k PR #44 (encode and decode hot-path parity) on main b9b8c4c, for validation
           persist-credentials: false
           path: cpp
       - name: Conformance data (cache)
@@ -299,7 +299,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 0faa807285a71129c3f97069e13895ea9f9cb4eb # neo-j2k PR #44 (encode and decode hot-path parity) on main 0b5283d, for validation
+          ref: 90ff1d21abac019745ea4fb7d8d985fa399f0354 # neo-j2k PR #44 (encode and decode hot-path parity) on main b9b8c4c, for validation
           persist-credentials: false
           path: cpp
       - name: C++ toolchain
@@ -390,7 +390,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 0faa807285a71129c3f97069e13895ea9f9cb4eb # neo-j2k PR #44 (encode and decode hot-path parity) on main 0b5283d, for validation
+          ref: 90ff1d21abac019745ea4fb7d8d985fa399f0354 # neo-j2k PR #44 (encode and decode hot-path parity) on main b9b8c4c, for validation
           persist-credentials: false
           path: cpp
       - name: Rust (rust-toolchain.toml)
