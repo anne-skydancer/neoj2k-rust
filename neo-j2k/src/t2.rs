@@ -423,7 +423,7 @@ impl TagTree {
             && leaf == 0
         {
             node.decode(bio, 0, threshold);
-            return Ok(node.value);
+            return Ok(node.value());
         }
         if leaf >= self.width * self.height {
             return Err(invalid_leaf());
@@ -456,7 +456,7 @@ impl TagTree {
         for &index in path[..depth].iter().rev() {
             low = nodes[index].decode(bio, low, threshold);
         }
-        Ok(nodes[leaf].value)
+        Ok(nodes[leaf].value())
     }
 }
 

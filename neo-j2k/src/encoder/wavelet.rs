@@ -151,13 +151,15 @@ pub(super) fn colour_transform(planes: &mut [i32], samples: usize, reversible: b
     let (red, tail) = planes.split_at_mut(samples);
     let (green, tail) = tail.split_at_mut(samples);
     let (blue, _) = tail.split_at_mut(samples);
-    for ((red, green), blue) in red.iter_mut().zip(green).zip(blue) {
-        if reversible {
+    if reversible {
+        for ((red, green), blue) in red.iter_mut().zip(green).zip(blue) {
             let (r, g, b) = (*red, *green, *blue);
             *red = (r + 2 * g + b) >> 2;
             *green = b - g;
             *blue = r - g;
-        } else {
+        }
+    } else {
+        for ((red, green), blue) in red.iter_mut().zip(green).zip(blue) {
             let (r, g, b) = (from_sample(*red), from_sample(*green), from_sample(*blue));
             *red = to_sample(0.299 * r + 0.587 * g + 0.114 * b);
             *green = to_sample(-0.16875 * r - 0.331260 * g + 0.5 * b);
@@ -166,19 +168,33 @@ pub(super) fn colour_transform(planes: &mut [i32], samples: usize, reversible: b
     }
 }
 
-fn lift_53(line: &mut [i32]) {
-    let last = line.len() - 1;
-    for at in (1..last).step_by(2) {
-        let prediction = line[at - 1].wrapping_add(line[at + 1]) >> 1;
-        line[at] = line[at].wrapping_sub(prediction);
+fn lift_53_split(evens: &mut [i32], odds: &mut [i32]) {
+    let n_even = evens.len();
+    let n_odd = odds.len();
+    let interior_odd = n_even - 1;
+    for ((odd, &e0), &e1) in odds[..interior_odd]
+        .iter_mut()
+        .zip(&evens[..interior_odd])
+        .zip(&evens[1..])
+    {
+        *odd = odd.wrapping_sub(e0.wrapping_add(e1) >> 1);
     }
-    if last % 2 == 1 {
-        line[last] = line[last].wrapping_sub(line[last - 1]);
+    if n_odd > interior_odd {
+        odds[n_odd - 1] = odds[n_odd - 1].wrapping_sub(evens[n_odd - 1]);
     }
-    for at in (0..=last).step_by(2) {
-        let left = line[at.abs_diff(1)];
-        let right = line[if at == last { at - 1 } else { at + 1 }];
-        line[at] = line[at].wrapping_add(left.wrapping_add(right).wrapping_add(2) >> 2);
+
+    evens[0] = evens[0].wrapping_add(odds[0].wrapping_add(odds[0]).wrapping_add(2) >> 2);
+    let interior_even = n_odd;
+    for ((even, &o0), &o1) in evens[1..interior_even]
+        .iter_mut()
+        .zip(&odds[..interior_even - 1])
+        .zip(&odds[1..interior_even])
+    {
+        *even = even.wrapping_add(o0.wrapping_add(o1).wrapping_add(2) >> 2);
+    }
+    if n_even > n_odd {
+        let tail = odds[n_odd - 1];
+        evens[n_odd] = evens[n_odd].wrapping_add(tail.wrapping_add(tail).wrapping_add(2) >> 2);
     }
 }
 
@@ -203,8 +219,18 @@ fn lift_53_columns(line: &mut [[i32; COLUMN_BATCH_53]]) {
 
 fn lift_97_columns<const LANES: usize>(line: &mut [[i32; LANES]], parity: usize, coefficient: f32) {
     let last = line.len() - 1;
-    for at in (parity..last).step_by(2) {
-        let [above, centre, below] = [line[at.abs_diff(1)], line[at], line[at + 1]];
+    let start = if parity == 0 {
+        let [centre, below] = [line[0], line[1]];
+        line[0] = core::array::from_fn(|i| {
+            let sum = from_sample(below[i]) + from_sample(below[i]);
+            to_sample(from_sample(centre[i]) + sum * coefficient)
+        });
+        2
+    } else {
+        1
+    };
+    for at in (start..last).step_by(2) {
+        let [above, centre, below] = [line[at - 1], line[at], line[at + 1]];
         line[at] = core::array::from_fn(|i| {
             let sum = from_sample(above[i]) + from_sample(below[i]);
             to_sample(from_sample(centre[i]) + sum * coefficient)
@@ -292,48 +318,96 @@ fn forward_columns(
     end
 }
 
-fn lift_97(line: &mut [i32], parity: usize, coefficient: f32) {
-    let last = line.len() - 1;
-    for at in (parity..last).step_by(2) {
-        let sum = from_sample(line[at.abs_diff(1)]) + from_sample(line[at + 1]);
-        line[at] = to_sample(from_sample(line[at]) + sum * coefficient);
+fn lift_97_odd(evens: &[i32], odds: &mut [i32], coefficient: f32) {
+    let interior = evens.len() - 1;
+    for ((odd, &e0), &e1) in odds[..interior].iter_mut().zip(&evens[..interior]).zip(&evens[1..]) {
+        let sum = from_sample(e0) + from_sample(e1);
+        *odd = to_sample(from_sample(*odd) + sum * coefficient);
     }
-    if last % 2 == parity {
-        // Forward OpenJPEG doubles the neighbour, unlike its inverse's doubled coefficient.
-        let neighbour = 2.0 * from_sample(line[last - 1]);
-        line[last] = to_sample(from_sample(line[last]) + neighbour * coefficient);
+    if odds.len() > interior {
+        let neighbour = 2.0 * from_sample(evens[interior]);
+        odds[interior] = to_sample(from_sample(odds[interior]) + neighbour * coefficient);
     }
 }
 
-fn lift_and_scale_97(line: &mut [i32]) {
-    lift_97(line, 1, ALPHA);
-    lift_97(line, 0, BETA);
-    lift_97(line, 1, GAMMA);
-    lift_97(line, 0, DELTA);
-    for sample in line.iter_mut().step_by(2) {
+fn lift_97_even(evens: &mut [i32], odds: &[i32], coefficient: f32) {
+    let first_odd = from_sample(odds[0]);
+    evens[0] = to_sample(from_sample(evens[0]) + (first_odd + first_odd) * coefficient);
+    let interior = odds.len();
+    for ((even, &o0), &o1) in evens[1..interior]
+        .iter_mut()
+        .zip(&odds[..interior - 1])
+        .zip(&odds[1..interior])
+    {
+        let sum = from_sample(o0) + from_sample(o1);
+        *even = to_sample(from_sample(*even) + sum * coefficient);
+    }
+    if evens.len() > interior {
+        // Forward OpenJPEG doubles the neighbour, unlike its inverse's doubled coefficient.
+        let neighbour = 2.0 * from_sample(odds[interior - 1]);
+        evens[interior] = to_sample(from_sample(evens[interior]) + neighbour * coefficient);
+    }
+}
+
+fn lift_and_scale_97_split(evens: &mut [i32], odds: &mut [i32]) {
+    lift_97_odd(evens, odds, ALPHA);
+    lift_97_even(evens, odds, BETA);
+    lift_97_odd(evens, odds, GAMMA);
+    lift_97_even(evens, odds, DELTA);
+    for sample in evens {
         *sample = to_sample(from_sample(*sample) * INV_K);
     }
-    for sample in line.iter_mut().skip(1).step_by(2) {
+    for sample in odds {
         *sample = to_sample(from_sample(*sample) * K);
     }
 }
 
-fn forward_line(data: &mut [i32], stride: usize, reversible: bool, line: &mut [i32]) {
-    if line.len() < 2 {
+fn forward_column_tail(data: &mut [i32], stride: usize, rows: usize, reversible: bool, line: &mut [i32]) {
+    if rows < 2 {
         return;
     }
-    for (i, sample) in line.iter_mut().enumerate() {
-        *sample = data[i * stride];
+    let split = rows.div_ceil(2);
+    let (evens, odds) = line[..rows].split_at_mut(split);
+    for (k, slot) in evens.iter_mut().enumerate() {
+        *slot = data[(2 * k) * stride];
+    }
+    for (k, slot) in odds.iter_mut().enumerate() {
+        *slot = data[(2 * k + 1) * stride];
     }
     if reversible {
-        lift_53(line);
+        lift_53_split(evens, odds);
     } else {
-        lift_and_scale_97(line);
+        lift_and_scale_97_split(evens, odds);
     }
-    let bands = line.iter().step_by(2).chain(line.iter().skip(1).step_by(2));
-    for (dst, &sample) in data.iter_mut().step_by(stride).zip(bands) {
+    for (dst, &sample) in data.iter_mut().step_by(stride).zip(&line[..rows]) {
         *dst = sample;
     }
+}
+
+fn forward_row(row: &mut [i32], reversible: bool, line: &mut [i32]) {
+    let cols = row.len();
+    if cols < 2 {
+        return;
+    }
+    let split = cols.div_ceil(2);
+    let scratch = &mut line[..cols];
+    {
+        let (evens, odds) = scratch.split_at_mut(split);
+        let (pairs, rem) = row.as_chunks::<2>();
+        for ((even, odd), &[a, b]) in evens.iter_mut().zip(odds.iter_mut()).zip(pairs) {
+            *even = a;
+            *odd = b;
+        }
+        if let [last] = rem {
+            evens[split - 1] = *last;
+        }
+        if reversible {
+            lift_53_split(evens, odds);
+        } else {
+            lift_and_scale_97_split(evens, odds);
+        }
+    }
+    row.copy_from_slice(scratch);
 }
 
 pub(super) fn scratch_len(width: usize, height: usize, reversible: bool) -> usize {
@@ -364,11 +438,11 @@ pub(super) fn forward(
         // The C++ encoder transforms columns before rows, the reverse of its decoder.
         let batched = forward_columns(plane, width, cols, rows, reversible, line);
         for col in batched..cols {
-            forward_line(&mut plane[col..], width, reversible, &mut line[..rows]);
+            forward_column_tail(&mut plane[col..], width, rows, reversible, line);
         }
         for row in 0..rows {
             let at = row * width;
-            forward_line(&mut plane[at..at + cols], 1, reversible, &mut line[..cols]);
+            forward_row(&mut plane[at..at + cols], reversible, line);
         }
         cols = cols.div_ceil(2);
         rows = rows.div_ceil(2);

@@ -91,26 +91,33 @@ pub(crate) struct Destination<'a> {
 }
 
 /// Per-decoder Tier-1 coefficients, stripe flags, and gathered codeword bytes.
+/// Inline capacities cover code-blocks up to 4x4 (all subbands of 2x2..8x8 images)
+/// without heap allocation, spilling to the heap for larger blocks.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
-    data: Vec<i32>,
-    flags: Vec<u32>,
-    coded: Vec<u8>,
+    data: crate::tile::PoolVec<i32, 16>,
+    flags: crate::tile::PoolVec<u32, 20>,
+    coded: crate::tile::PoolVec<u8, 64>,
+    hint_samples: u16,
+    hint_flags: u16,
 }
 
 fn no_memory() -> Error {
     Error::static_message(ErrorKind::NoMemory, "Not enough memory to decode a code-block\n")
 }
 
-/// Grow a scratch buffer to at least `count` elements, keeping capacity across blocks/decodes.
-/// Buffers start empty and grow to the largest block actually decoded, so small images never
-/// pay for the 64x64 maximum up front.
-fn reserve_fixed<T: Copy + Default>(buffer: &mut Vec<T>, count: usize) -> Result<(), Error> {
+/// Grow a scratch buffer to at least `count` elements (up to `hint` when spilling), keeping capacity across blocks/decodes.
+fn reserve_fixed<T: Copy + Default, const N: usize>(
+    buffer: &mut crate::tile::PoolVec<T, N>,
+    count: usize,
+    hint: usize,
+) -> Result<(), Error> {
     if buffer.len() < count {
+        let target = count.max(hint);
         buffer
-            .try_reserve_exact(count - buffer.len())
+            .try_reserve_exact(target - buffer.len())
             .map_err(|_| no_memory())?;
-        buffer.resize(count, T::default());
+        buffer.resize(target, T::default());
     }
     Ok(())
 }
@@ -128,9 +135,20 @@ fn bits_as_i32(value: u32) -> i32 {
 }
 
 impl Scratch {
+    #[inline]
+    pub(crate) fn set_tile_hint(&mut self, max_samples: usize, max_flags: usize) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_SAMPLES (4096) and MAX_FLAGS (3078), which fit in u16"
+        )]
+        {
+            self.hint_samples = max_samples.min(MAX_SAMPLES) as u16;
+            self.hint_flags = max_flags.min(MAX_FLAGS) as u16;
+        }
+    }
+
     pub(crate) fn retained_bytes(&self) -> u64 {
-        (self.data.capacity() * size_of::<i32>() + self.flags.capacity() * size_of::<u32>() + self.coded.capacity())
-            as u64
+        self.data.capacity_bytes() + self.flags.capacity_bytes() + self.coded.capacity_bytes()
     }
 
     /// Decode the code-block's complete packet contributions and write its tile coefficients.
@@ -220,8 +238,8 @@ impl Scratch {
         } else {
             first
         };
-        reserve_fixed(&mut self.data, samples)?;
-        reserve_fixed(&mut self.flags, flag_count)?;
+        reserve_fixed(&mut self.data, samples, usize::from(self.hint_samples))?;
+        reserve_fixed(&mut self.flags, flag_count, usize::from(self.hint_flags))?;
         let mut passes = Passes {
             data: &mut self.data[..samples],
             flags: &mut self.flags[..flag_count],

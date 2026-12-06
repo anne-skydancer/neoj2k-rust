@@ -346,7 +346,7 @@ impl Passes<'_> {
                 let mut refined = 0;
                 while eligible != 0 {
                     let shift = eligible.trailing_zeros() - SIGMA_THIS.trailing_zeros();
-                    let lane = (shift / 3) as usize;
+                    let lane = ((shift * 3) >> 3) as usize;
                     let flags = column >> shift;
                     let decision = if RAW {
                         mq.raw()

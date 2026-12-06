@@ -143,6 +143,19 @@ pub(super) fn decode(
     scratch: &mut t1::Scratch,
     diagnostics: &mut Diagnostics,
 ) -> Result<(), Error> {
+    let mut max_samples = 0_usize;
+    let mut max_flags = 0_usize;
+    let tail = &component.res[component.res.len().saturating_sub(2)..];
+    for res in tail {
+        for band in &component.blocks.bands[idx(res.bands.clone())] {
+            let bw = (band.rect.width() as usize).min(64);
+            let bh = (band.rect.height() as usize).min(64);
+            max_samples = max_samples.max(bw * bh);
+            max_flags = max_flags.max((bw + 2) * (bh.div_ceil(4) + 2));
+        }
+    }
+    scratch.set_tile_hint(max_samples, max_flags);
+
     let coding = Coding::new(component);
     if component.known_zero && !component.reversible && component.samples.len() >= (1 << 18) {
         for block in blocks::<false>(component.blocks, component.res, 0..0) {

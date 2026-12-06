@@ -27,36 +27,50 @@ pub(crate) struct Segment {
 }
 
 /// One node of a packet tag tree. The trees of every precinct share the tile pool's `nodes`.
-#[derive(Debug, Clone, Copy)]
+/// Stored as `MAX_VALUE - value` in `i16` so that all-zero `Default` represents `UNSET`.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TagNode {
-    pub(crate) value: i32,
-    pub(crate) low: i32,
-}
-
-impl Default for TagNode {
-    fn default() -> Self {
-        Self::UNSET
-    }
+    unset_minus_value: i16,
+    low: i16,
 }
 
 impl TagNode {
     // OpenJPEG's sentinel also bounds how far an unterminated tag code is read.
     pub(crate) const MAX_VALUE: i32 = 999;
     pub(crate) const UNSET: Self = Self {
-        value: Self::MAX_VALUE,
+        unset_minus_value: 0,
         low: 0,
     };
 
+    #[inline(always)]
+    pub(crate) const fn value(self) -> i32 {
+        Self::MAX_VALUE - (self.unset_minus_value as i32)
+    }
+
     pub(crate) fn decode(&mut self, bio: &mut crate::t2::Bio<'_>, inherited_low: i32, threshold: i32) -> i32 {
-        let mut low = inherited_low.max(self.low);
-        while low < threshold && low < self.value {
+        let mut low = inherited_low.max(i32::from(self.low));
+        let mut value = self.value();
+        while low < threshold && low < value {
             if bio.bit() != 0 {
-                self.value = low;
+                value = low;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "0 <= value <= MAX_VALUE (999) fits in i16"
+                )]
+                {
+                    self.unset_minus_value = (Self::MAX_VALUE - value) as i16;
+                }
                 break;
             }
             low += 1;
         }
-        self.low = low;
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "clamped to 0..=MAX_VALUE (999) fits in i16"
+        )]
+        {
+            self.low = low.clamp(0, Self::MAX_VALUE) as i16;
+        }
         low
     }
 }
@@ -187,6 +201,7 @@ pub(crate) struct PoolVec<T: Default, const N: usize> {
 }
 
 impl<T: Default, const N: usize> Default for PoolVec<T, N> {
+    #[inline]
     fn default() -> Self {
         Self {
             inline: [(); N].map(|_| T::default()),
@@ -246,14 +261,17 @@ impl<T: Default, const N: usize> PoolVec<T, N> {
     }
 
     /// Whether the store has spilled to the heap (and keeps its capacity across clears).
+    #[inline]
     fn heap_mode(&self) -> bool {
-        self.heap.capacity() > 0
+        self.heap.capacity() > 0 || (N == 0 && self.len > 0)
     }
 
+    #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
+    #[inline]
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         if self.heap_mode() {
             &mut self.heap
@@ -284,6 +302,26 @@ impl<T: Default, const N: usize> PoolVec<T, N> {
         }
     }
 
+    pub(crate) fn extend_from_slice(&mut self, slice: &[T])
+    where
+        T: Copy,
+    {
+        if slice.is_empty() {
+            return;
+        }
+        let next = self.len.checked_add(slice.len()).expect("PoolVec capacity overflow");
+        if !self.heap_mode() && next <= N {
+            self.inline[self.len..next].copy_from_slice(slice);
+            self.len = next;
+            return;
+        }
+        if !self.heap_mode() {
+            self.move_inline_to(Vec::with_capacity(next));
+        }
+        self.heap.extend_from_slice(slice);
+        self.len = next;
+    }
+
     pub(crate) fn truncate(&mut self, count: usize) {
         if count < self.len {
             if self.heap_mode() {
@@ -295,6 +333,7 @@ impl<T: Default, const N: usize> PoolVec<T, N> {
         }
     }
 
+    #[inline]
     pub(crate) fn as_slice(&self) -> &[T] {
         if self.heap_mode() {
             &self.heap
@@ -370,7 +409,7 @@ impl<T: Default, const N: usize> PoolVec<T, N> {
                 for slot in &mut self.inline[self.len..count] {
                     *slot = f();
                 }
-            } else if count < self.len {
+            } else {
                 self.drop_inline(self.len, count);
             }
             self.len = count;
@@ -386,16 +425,23 @@ impl<T: Default, const N: usize> PoolVec<T, N> {
 
 impl<T: Clone + Default, const N: usize> Clone for PoolVec<T, N> {
     fn clone(&self) -> Self {
-        let mut out = Self::default();
         if self.heap_mode() {
-            out.heap = self.heap.clone();
+            Self {
+                inline: [(); N].map(|_| T::default()),
+                len: self.len,
+                heap: self.heap.clone(),
+            }
         } else {
-            for (slot, value) in out.inline[..self.len].iter_mut().zip(&self.inline[..self.len]) {
+            let mut inline = [(); N].map(|_| T::default());
+            for (slot, value) in inline[..self.len].iter_mut().zip(&self.inline[..self.len]) {
                 *slot = value.clone();
             }
+            Self {
+                inline,
+                len: self.len,
+                heap: Vec::new(),
+            }
         }
-        out.len = self.len;
-        out
     }
 }
 
@@ -417,29 +463,29 @@ impl<'a, T: Default, const N: usize> IntoIterator for &'a mut PoolVec<T, N> {
 
 impl<T: Default, const N: usize> core::ops::Deref for PoolVec<T, N> {
     type Target = [T];
+    #[inline]
     fn deref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
 impl<T: Default, const N: usize> core::ops::DerefMut for PoolVec<T, N> {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
-        if self.heap_mode() {
-            &mut self.heap
-        } else {
-            &mut self.inline[..self.len]
-        }
+        self.as_mut_slice()
     }
 }
 
 impl<T: Default, const N: usize> core::ops::Index<usize> for PoolVec<T, N> {
     type Output = T;
+    #[inline]
     fn index(&self, index: usize) -> &T {
         &self.as_slice()[index]
     }
 }
 
 impl<T: Default, const N: usize> core::ops::IndexMut<usize> for PoolVec<T, N> {
+    #[inline]
     fn index_mut(&mut self, index: usize) -> &mut T {
         &mut self.deref_mut()[index]
     }
@@ -447,6 +493,7 @@ impl<T: Default, const N: usize> core::ops::IndexMut<usize> for PoolVec<T, N> {
 
 impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeFull> for PoolVec<T, N> {
     type Output = [T];
+    #[inline]
     fn index(&self, _: core::ops::RangeFull) -> &[T] {
         self.as_slice()
     }
@@ -454,6 +501,7 @@ impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeFull> for Pool
 
 impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeFrom<usize>> for PoolVec<T, N> {
     type Output = [T];
+    #[inline]
     fn index(&self, range: core::ops::RangeFrom<usize>) -> &[T] {
         &self.as_slice()[range]
     }
@@ -461,19 +509,29 @@ impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeFrom<usize>> f
 
 impl<T: Default, const N: usize> core::ops::Index<core::ops::RangeTo<usize>> for PoolVec<T, N> {
     type Output = [T];
+    #[inline]
     fn index(&self, range: core::ops::RangeTo<usize>) -> &[T] {
         &self.as_slice()[range]
     }
 }
 
+impl<T: Default, const N: usize> core::ops::IndexMut<core::ops::RangeTo<usize>> for PoolVec<T, N> {
+    #[inline]
+    fn index_mut(&mut self, range: core::ops::RangeTo<usize>) -> &mut [T] {
+        &mut self.deref_mut()[range]
+    }
+}
+
 impl<T: Default, const N: usize> core::ops::Index<Range<usize>> for PoolVec<T, N> {
     type Output = [T];
+    #[inline]
     fn index(&self, range: Range<usize>) -> &[T] {
         &self.as_slice()[range]
     }
 }
 
 impl<T: Default, const N: usize> core::ops::IndexMut<Range<usize>> for PoolVec<T, N> {
+    #[inline]
     fn index_mut(&mut self, range: Range<usize>) -> &mut [T] {
         &mut self.deref_mut()[range]
     }
@@ -496,9 +554,9 @@ pub(crate) type CblkPool = PoolVec<CodeBlock, INLINE_CODE_BLOCKS>;
 pub(crate) type NodePool = PoolVec<TagNode, 96>;
 pub(crate) type SegPool = PoolVec<Segment, { 4 * INLINE_CODE_BLOCKS }>;
 pub(crate) type ChunkPool = PoolVec<Range<usize>, { 4 * INLINE_CODE_BLOCKS }>;
-pub(crate) type SamplePool = PoolVec<i32, 64>;
-/// One decoded image component's plane: inline up to 16x16 so small decodes never allocate.
-pub(crate) type PlanePool = PoolVec<i32, 256>;
+pub(crate) type SamplePool = PoolVec<i32, 16>;
+/// One decoded image component's plane: tiny inline footprint so direct decodes skip 1 KiB clears.
+pub(crate) type PlanePool = PoolVec<i32, 16>;
 
 #[derive(Debug, Default)]
 pub(crate) struct TilePool {
@@ -1006,7 +1064,7 @@ mod pool_vec_tests {
         drop(clone);
         items.clear();
         assert_eq!(counts.drops.get(), 3);
-        assert!(items.inline.iter().all(|item| item.counts.is_none()));
+        assert!(items.inactive_inline().iter().all(|item| item.counts.is_none()));
         items.push(Owned::new(6, &counts));
         assert_eq!(items.release(), 0);
         assert_eq!(counts.drops.get(), 4);
@@ -1022,7 +1080,7 @@ mod pool_vec_tests {
             "clear retains only the empty backing allocation"
         );
         items.release();
-        assert!(items.inline.iter().all(|item| item.counts.is_none()));
+        assert!(items.inactive_inline().iter().all(|item| item.counts.is_none()));
 
         let counts = Rc::new(Counts::default());
         let mut items = PoolVec::<Owned, 1>::from_vec(vec![Owned::new(9, &counts)]);
@@ -1030,7 +1088,7 @@ mod pool_vec_tests {
         items.resize_with(3, || Owned::new(10, &counts));
         assert_eq!(items[0].bytes.as_ptr(), pointer);
         assert_eq!(counts.clones.get(), 0);
-        assert!(items.inline.iter().all(|item| item.counts.is_none()));
+        assert!(items.inactive_inline().iter().all(|item| item.counts.is_none()));
         items.release();
         assert_eq!(counts.drops.get(), 3);
     }

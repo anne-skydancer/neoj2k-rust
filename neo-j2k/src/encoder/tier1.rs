@@ -7,17 +7,28 @@ mod differential;
 mod distortion;
 mod mq;
 
-use super::{Block, Pass, T1Params, memory_error, wavelet};
+use core::cell::Cell;
+
+#[cfg(any(test, feature = "bench-internals"))]
+use super::Block;
+use super::{Pass, T1Params, memory_error, wavelet};
 use crate::t1::tables::{SIGN_CONTEXT, SIGN_PREDICTION, ZERO_CONTEXT};
 use crate::{Error, ErrorKind};
 use mq::{CONTEXT_AGGREGATE, CONTEXT_UNIFORM, Encoder, Run};
 
 const FRACTIONAL_BITS: u32 = 6;
 const MAX_SIDE: usize = 64;
-const MAX_SAMPLES: usize = MAX_SIDE * MAX_SIDE;
 const MAX_FLAGS: usize = (MAX_SIDE + 2) * (MAX_SIDE.div_ceil(4) + 2);
 const MAX_PASSES: usize = 3 * (31 - FRACTIONAL_BITS as usize);
-const CODE_CAPACITY: usize = 1 + 74 + 3 * (MAX_PASSES - 2) + MAX_SAMPLES * 4;
+const SHORT_HEIGHT: usize = 4;
+
+fn code_capacity(samples: usize) -> usize {
+    1 + 74 + 3 * (MAX_PASSES - 2) + samples * 4
+}
+
+fn pair_capacity(samples: usize) -> usize {
+    samples.next_power_of_two().max(4)
+}
 
 const SIGMA_THIS: u32 = 1 << 4;
 const SIGMA_NEIGHBOURS: u32 = 0x1ef;
@@ -34,6 +45,34 @@ pub(super) struct Workspace {
     bytes: Vec<u8>,
     passes: Vec<Pass>,
     pairs: Vec<u8>,
+}
+
+impl Workspace {
+    /// Pre-size the Tier-1 scratch buffers once for the largest code-block of a tile,
+    /// avoiding repeated `try_reserve_exact` reallocations from coarse to fine bands.
+    pub(super) fn prepare_for_tile(&mut self, max_samples: usize, max_flags: usize) -> Result<(), Error> {
+        if max_samples == 0 {
+            return Ok(());
+        }
+        reserve_buffer(&mut self.samples, max_samples)?;
+        reserve_buffer(&mut self.flags, max_flags)?;
+        reserve_buffer(&mut self.bytes, code_capacity(max_samples))?;
+        reserve_buffer(&mut self.pairs, pair_capacity(max_samples))?;
+        if self.passes.capacity() < MAX_PASSES {
+            self.passes
+                .try_reserve_exact(MAX_PASSES - self.passes.len())
+                .map_err(|_| memory_error())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn encoded_bytes(&self, len: usize) -> &[u8] {
+        &self.bytes[1..1 + len]
+    }
+
+    pub(super) fn encoded_passes(&self) -> &[Pass] {
+        &self.passes
+    }
 }
 
 fn reserve_buffer<T: Copy + Default>(buffer: &mut Vec<T>, len: usize) -> Result<(), Error> {
@@ -112,16 +151,50 @@ const MAGNITUDE_PAIR: [u8; 4] = [
 ];
 const _: () = assert!(CONTEXT_MAGNITUDE * 2 + 4 < 128);
 
-/// The refinement pass's pairs (context, bit), one byte a sample at most.
-type PairList = [u8; MAX_SAMPLES];
+struct Row<'f> {
+    left: &'f [Cell<u32>],
+    mid: &'f [Cell<u32>],
+    right: &'f [Cell<u32>],
+}
+
+impl<'f> Row<'f> {
+    #[inline(always)]
+    fn new(row: &'f [Cell<u32>], width: usize) -> Self {
+        Self {
+            left: &row[..width],
+            mid: &row[1..width + 1],
+            right: &row[2..width + 2],
+        }
+    }
+}
+
+struct Stripe<'f> {
+    above: Row<'f>,
+    here: Row<'f>,
+    below: Row<'f>,
+}
+
+#[inline(always)]
+fn set_bits(cell: &Cell<u32>, bits: u32) {
+    cell.set(cell.get() | bits);
+}
 
 /// The rows of a column that a cleanup pass may code: bit 3r is row r.
 const ALL_ROWS: u32 = 0x249;
 
 impl<const DIST: bool> Passes<'_, DIST> {
-    fn initialize(&mut self) {
-        self.flags.fill(0);
+    fn initialize<const SHORT: bool>(&mut self) {
         let stride = self.width + 2;
+        if SHORT {
+            let out_of_bounds = if self.height == 4 {
+                0
+            } else {
+                ALL_PI & (u32::MAX << (21 + self.height * 3))
+            };
+            self.flags[stride..2 * stride].fill(out_of_bounds);
+            return;
+        }
+        self.flags.fill(0);
         let stripes = self.height.div_ceil(4);
         self.flags[..stride].fill(ALL_PI);
         self.flags[(stripes + 1) * stride..].fill(ALL_PI);
@@ -133,18 +206,36 @@ impl<const DIST: bool> Passes<'_, DIST> {
     }
 
     #[inline(always)]
-    fn significance_context(&self, flags: u32) -> usize {
-        usize::from(self.zero_context[(flags & SIGMA_NEIGHBOURS) as usize])
+    fn stripe(flags: &mut [u32], width: usize, index: usize) -> Stripe<'_> {
+        assert!(width <= MAX_SIDE);
+        let stride = width + 2;
+        let cells = Cell::from_mut(&mut flags[index * stride..(index + 3) * stride]).as_slice_of_cells();
+        Stripe {
+            above: Row::new(&cells[..stride], width),
+            here: Row::new(&cells[stride..2 * stride], width),
+            below: Row::new(&cells[2 * stride..], width),
+        }
     }
 
-    /// Codes the sign of the sample of row `LANE` of the column at `index`, which has just become significant, and
+    #[inline(always)]
+    fn significance_context(zero_context: &[u8; 512], flags: u32) -> usize {
+        usize::from(zero_context[(flags & SIGMA_NEIGHBOURS) as usize])
+    }
+
+    /// Codes the sign of the sample of row `LANE` of the column at `col`, which has just become significant, and
     /// marks it and its neighbours in the flags. The row is a constant, so that every shift is.
     #[inline(always)]
-    fn sign<const LANE: usize>(&mut self, coder: &mut Run<'_>, index: usize, sample: u32, column_flags: &mut u32) {
+    fn sign<const LANE: usize, const SHORT: bool>(
+        stripe: &Stripe<'_>,
+        coder: &mut Run<'_>,
+        col: usize,
+        sample: u32,
+        column_flags: &mut u32,
+    ) {
         let flags = *column_flags;
         let shift = LANE * 3;
-        let west = self.flags[index - 1];
-        let east = self.flags[index + 1];
+        let west = stripe.here.left[col].get();
+        let east = stripe.here.right[col].get();
         let north_shift = if LANE == 0 { 14 } else { 12 + LANE * 3 };
         let mut lookup = (flags >> shift) & 0x00aa;
         lookup |= (west >> (19 + shift)) & 1;
@@ -158,29 +249,32 @@ impl<const DIST: bool> Passes<'_, DIST> {
             sign ^ u32::from(SIGN_PREDICTION[lookup]),
         );
 
-        self.flags[index - 1] = west | ((1 << 5) << shift);
+        stripe.here.left[col].set(west | ((1 << 5) << shift));
         *column_flags = flags | (((sign << 19) | SIGMA_THIS) << shift);
-        self.flags[index + 1] = east | ((1 << 3) << shift);
-        if LANE == 0 {
-            let above = index - self.width - 2;
-            self.flags[above] |= (sign << 31) | (1 << 16);
-            self.flags[above - 1] |= 1 << 17;
-            self.flags[above + 1] |= 1 << 15;
+        stripe.here.right[col].set(east | ((1 << 3) << shift));
+        if !SHORT && LANE == 0 {
+            set_bits(&stripe.above.mid[col], (sign << 31) | (1 << 16));
+            set_bits(&stripe.above.left[col], 1 << 17);
+            set_bits(&stripe.above.right[col], 1 << 15);
         }
-        if LANE == 3 {
-            let below = index + self.width + 2;
-            self.flags[below] |= (sign << 18) | (1 << 1);
-            self.flags[below - 1] |= 1 << 2;
-            self.flags[below + 1] |= 1;
+        if !SHORT && LANE == 3 {
+            set_bits(&stripe.below.mid[col], (sign << 18) | (1 << 1));
+            set_bits(&stripe.below.left[col], 1 << 2);
+            set_bits(&stripe.below.right[col], 1);
         }
     }
 
     /// One row of a column in the significance-propagation pass.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hot per-lane helper keeps all state in registers"
+    )]
     #[inline(always)]
-    fn significance_lane<const LANE: usize>(
-        &mut self,
+    fn significance_lane<const LANE: usize, const SHORT: bool>(
+        zero_context: &[u8; 512],
+        stripe: &Stripe<'_>,
         coder: &mut Run<'_>,
-        index: usize,
+        col: usize,
         sample: u32,
         plane: Plane<DIST>,
         column_flags: &mut u32,
@@ -189,9 +283,9 @@ impl<const DIST: bool> Passes<'_, DIST> {
         let mut change = 0;
         if flags & (SIGMA_THIS | PI_THIS) == 0 && flags & SIGMA_NEIGHBOURS != 0 {
             let significant = plane.bit(sample);
-            coder.symbol(self.significance_context(flags), significant);
+            coder.symbol(Self::significance_context(zero_context, flags), significant);
             if significant != 0 {
-                self.sign::<LANE>(coder, index, sample, column_flags);
+                Self::sign::<LANE, SHORT>(stripe, coder, col, sample, column_flags);
                 change = plane.decrease(plane.significance, sample);
             }
             *column_flags |= PI_THIS << (LANE * 3);
@@ -199,51 +293,100 @@ impl<const DIST: bool> Passes<'_, DIST> {
         change
     }
 
-    /// The flags index of a stripe's first column.
-    fn stripe_base(&self, stripe: usize) -> usize {
-        (stripe + 1) * (self.width + 2) + 1
-    }
-
     #[inline(never)]
-    fn significance(&mut self, registers: &mut Encoder<'_>, plane: Plane<DIST>) -> i32 {
+    fn significance<const SHORT: bool>(&mut self, registers: &mut Encoder<'_>, plane: Plane<DIST>) -> i32 {
         let mut coder = registers.lend();
-        let data = self.data;
-        let (whole, partial) = data.split_at(self.height / 4 * 4 * self.width);
+        let width = self.width;
+        let zero_context = self.zero_context;
+        let (whole, partial) = self.data.split_at(self.height / 4 * 4 * width);
         let mut change = 0;
-        for (stripe, samples) in whole.chunks_exact(4 * self.width).enumerate() {
-            let base = self.stripe_base(stripe);
-            for (column, lanes) in samples.as_chunks::<4>().0.iter().enumerate() {
-                let index = base + column;
-                let mut column_flags = self.flags[index];
-                // Nothing to code in a column with no flags, or whose lanes are all significant
-                // or padding (padding is marked visited).
+        for (stripe_idx, samples) in whole.chunks_exact(4 * width).enumerate() {
+            let stripe = Self::stripe(self.flags, width, stripe_idx);
+            let columns = &samples.as_chunks::<4>().0[..width];
+            for (col, lanes) in columns.iter().enumerate() {
+                let mut column_flags = stripe.here.mid[col].get();
                 if column_flags == 0 || (column_flags | (column_flags >> PI_TO_SIGMA)) & ALL_SIGMA == ALL_SIGMA {
                     continue;
                 }
-                change += self.significance_lane::<0>(&mut coder, index, lanes[0], plane, &mut column_flags);
-                change += self.significance_lane::<1>(&mut coder, index, lanes[1], plane, &mut column_flags);
-                change += self.significance_lane::<2>(&mut coder, index, lanes[2], plane, &mut column_flags);
-                change += self.significance_lane::<3>(&mut coder, index, lanes[3], plane, &mut column_flags);
-                self.flags[index] = column_flags;
+                change += Self::significance_lane::<0, SHORT>(
+                    zero_context,
+                    &stripe,
+                    &mut coder,
+                    col,
+                    lanes[0],
+                    plane,
+                    &mut column_flags,
+                );
+                change += Self::significance_lane::<1, SHORT>(
+                    zero_context,
+                    &stripe,
+                    &mut coder,
+                    col,
+                    lanes[1],
+                    plane,
+                    &mut column_flags,
+                );
+                change += Self::significance_lane::<2, SHORT>(
+                    zero_context,
+                    &stripe,
+                    &mut coder,
+                    col,
+                    lanes[2],
+                    plane,
+                    &mut column_flags,
+                );
+                change += Self::significance_lane::<3, SHORT>(
+                    zero_context,
+                    &stripe,
+                    &mut coder,
+                    col,
+                    lanes[3],
+                    plane,
+                    &mut column_flags,
+                );
+                stripe.here.mid[col].set(column_flags);
             }
         }
-        let rows = partial.len() / self.width;
+        let rows = partial.len() / width;
         if rows != 0 {
-            let base = self.stripe_base(self.height / 4);
-            for (column, lanes) in partial.chunks_exact(rows).enumerate() {
-                let index = base + column;
-                let mut column_flags = self.flags[index];
+            let stripe = Self::stripe(self.flags, width, if SHORT { 0 } else { self.height / 4 });
+            for (col, lanes) in partial.chunks_exact(rows).take(width).enumerate() {
+                let mut column_flags = stripe.here.mid[col].get();
                 if column_flags == 0 || (column_flags | (column_flags >> PI_TO_SIGMA)) & ALL_SIGMA == ALL_SIGMA {
                     continue;
                 }
-                change += self.significance_lane::<0>(&mut coder, index, lanes[0], plane, &mut column_flags);
+                change += Self::significance_lane::<0, SHORT>(
+                    zero_context,
+                    &stripe,
+                    &mut coder,
+                    col,
+                    lanes[0],
+                    plane,
+                    &mut column_flags,
+                );
                 if let Some(&sample) = lanes.get(1) {
-                    change += self.significance_lane::<1>(&mut coder, index, sample, plane, &mut column_flags);
+                    change += Self::significance_lane::<1, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        sample,
+                        plane,
+                        &mut column_flags,
+                    );
                 }
                 if let Some(&sample) = lanes.get(2) {
-                    change += self.significance_lane::<2>(&mut coder, index, sample, plane, &mut column_flags);
+                    change += Self::significance_lane::<2, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        sample,
+                        plane,
+                        &mut column_flags,
+                    );
                 }
-                self.flags[index] = column_flags;
+                stripe.here.mid[col].set(column_flags);
             }
         }
         let kept = coder.finish();
@@ -255,7 +398,7 @@ impl<const DIST: bool> Passes<'_, DIST> {
     /// it when the row is not refined), and the list grows by one when the column's `eligible` mask has the row.
     #[inline(always)]
     fn refine_row<const LANE: usize>(
-        list: &mut PairList,
+        list: &mut [u8],
         length: &mut usize,
         flags: u32,
         eligible: u32,
@@ -266,7 +409,7 @@ impl<const DIST: bool> Passes<'_, DIST> {
         let refined = (eligible >> (4 + 3 * LANE)) & 1 != 0;
         let row = flags >> (3 * LANE);
         let context = u32::from(row & SIGMA_NEIGHBOURS != 0) | ((row >> 19) & 2);
-        list[*length & (MAX_SAMPLES - 1)] = MAGNITUDE_PAIR[(context & 3) as usize] | u8::from(plane.bit(sample) != 0);
+        list[*length & (list.len() - 1)] = MAGNITUDE_PAIR[(context & 3) as usize] | u8::from(plane.bit(sample) != 0);
         *length += usize::from(refined);
         *change += plane.decrease(plane.refinement, sample) & -i32::from(refined);
     }
@@ -275,17 +418,19 @@ impl<const DIST: bool> Passes<'_, DIST> {
     /// contexts are fixed by the flags at its start: one scan lists the pairs of every stripe, and one loop codes
     /// the list.
     #[inline(never)]
-    fn refine(&mut self, registers: &mut Encoder<'_>, plane: Plane<DIST>, list: &mut PairList) -> i32 {
+    fn refine(&mut self, registers: &mut Encoder<'_>, plane: Plane<DIST>, list: &mut [u8]) -> i32 {
+        debug_assert!(list.len().is_power_of_two());
         let mut coder = registers.lend();
-        let data = self.data;
-        let (whole, partial) = data.split_at(self.height / 4 * 4 * self.width);
+        let width = self.width;
+        let stride = width + 2;
+        let (whole, partial) = self.data.split_at(self.height / 4 * 4 * width);
         let mut length = 0;
         let mut change = 0;
-        for (stripe, samples) in whole.chunks_exact(4 * self.width).enumerate() {
-            let base = self.stripe_base(stripe);
-            for (column, lanes) in samples.as_chunks::<4>().0.iter().enumerate() {
-                let index = base + column;
-                let flags = self.flags[index];
+        for (stripe_idx, samples) in whole.chunks_exact(4 * width).enumerate() {
+            let row_flags = &mut self.flags[(stripe_idx + 1) * stride + 1..][..width];
+            let columns = &samples.as_chunks::<4>().0[..width];
+            for (slot, lanes) in row_flags.iter_mut().zip(columns) {
+                let flags = *slot;
                 // Padding lanes never get SIGMA_THIS, so only real samples are eligible.
                 let eligible = flags & !(flags >> PI_TO_SIGMA) & ALL_SIGMA;
                 if eligible == 0 {
@@ -295,15 +440,14 @@ impl<const DIST: bool> Passes<'_, DIST> {
                 Self::refine_row::<1>(list, &mut length, flags, eligible, lanes[1], plane, &mut change);
                 Self::refine_row::<2>(list, &mut length, flags, eligible, lanes[2], plane, &mut change);
                 Self::refine_row::<3>(list, &mut length, flags, eligible, lanes[3], plane, &mut change);
-                self.flags[index] = flags | (eligible << 16);
+                *slot = flags | (eligible << 16);
             }
         }
-        let rows = partial.len() / self.width;
+        let rows = partial.len() / width;
         if rows != 0 {
-            let base = self.stripe_base(self.height / 4);
-            for (column, lanes) in partial.chunks_exact(rows).enumerate() {
-                let index = base + column;
-                let flags = self.flags[index];
+            let row_flags = &mut self.flags[(self.height / 4 + 1) * stride + 1..][..width];
+            for (slot, lanes) in row_flags.iter_mut().zip(partial.chunks_exact(rows)) {
+                let flags = *slot;
                 let eligible = flags & !(flags >> PI_TO_SIGMA) & ALL_SIGMA;
                 if eligible == 0 {
                     continue;
@@ -315,7 +459,7 @@ impl<const DIST: bool> Passes<'_, DIST> {
                 if let Some(&sample) = lanes.get(2) {
                     Self::refine_row::<2>(list, &mut length, flags, eligible, sample, plane, &mut change);
                 }
-                self.flags[index] = flags | (eligible << 16);
+                *slot = flags | (eligible << 16);
             }
         }
         coder.pairs(&list[..length]);
@@ -326,11 +470,16 @@ impl<const DIST: bool> Passes<'_, DIST> {
 
     /// One row of a column of the cleanup pass, coded when the column's candidate mask `rows` has it: its
     /// significance, and its sign when it is.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hot per-lane helper keeps all state in registers"
+    )]
     #[inline(always)]
-    fn cleanup_lane<const LANE: usize>(
-        &mut self,
+    fn cleanup_lane<const LANE: usize, const SHORT: bool>(
+        zero_context: &[u8; 512],
+        stripe: &Stripe<'_>,
         coder: &mut Run<'_>,
-        index: usize,
+        col: usize,
         sample: u32,
         plane: Plane<DIST>,
         rows: u32,
@@ -340,9 +489,9 @@ impl<const DIST: bool> Passes<'_, DIST> {
         if (rows >> (3 * LANE)) & 1 != 0 {
             let flags = *column_flags >> (3 * LANE);
             let significant = plane.bit(sample);
-            coder.symbol(self.significance_context(flags), significant);
+            coder.symbol(Self::significance_context(zero_context, flags), significant);
             if significant != 0 {
-                self.sign::<LANE>(coder, index, sample, column_flags);
+                Self::sign::<LANE, SHORT>(stripe, coder, col, sample, column_flags);
                 change = plane.decrease(plane.significance, sample);
             }
         }
@@ -351,31 +500,32 @@ impl<const DIST: bool> Passes<'_, DIST> {
 
     /// The first significant row of a run-mode column: its sign alone is coded.
     #[inline(always)]
-    fn cleanup_first<const LANE: usize>(
-        &mut self,
+    fn cleanup_first<const LANE: usize, const SHORT: bool>(
+        stripe: &Stripe<'_>,
         coder: &mut Run<'_>,
-        index: usize,
+        col: usize,
         lanes: &[u32; 4],
         plane: Plane<DIST>,
         column_flags: &mut u32,
     ) -> i32 {
-        self.sign::<LANE>(coder, index, lanes[LANE], column_flags);
+        Self::sign::<LANE, SHORT>(stripe, coder, col, lanes[LANE], column_flags);
         plane.decrease(plane.significance, lanes[LANE])
     }
 
     #[inline(never)]
-    fn cleanup(&mut self, registers: &mut Encoder<'_>, plane: Plane<DIST>) -> i32 {
+    fn cleanup<const SHORT: bool>(&mut self, registers: &mut Encoder<'_>, plane: Plane<DIST>) -> i32 {
         let mut coder = registers.lend();
-        let data = self.data;
-        let (whole, partial) = data.split_at(self.height / 4 * 4 * self.width);
+        let width = self.width;
+        let zero_context = self.zero_context;
+        let (whole, partial) = self.data.split_at(self.height / 4 * 4 * width);
         let mut change = 0;
-        for (stripe, samples) in whole.chunks_exact(4 * self.width).enumerate() {
-            let base = self.stripe_base(stripe);
-            for (column, lanes) in samples.as_chunks::<4>().0.iter().enumerate() {
-                let index = base + column;
-                let mut column_flags = self.flags[index];
+        for (stripe_idx, samples) in whole.chunks_exact(4 * width).enumerate() {
+            let stripe = Self::stripe(self.flags, width, stripe_idx);
+            let columns = &samples.as_chunks::<4>().0[..width];
+            for (col, lanes) in columns.iter().enumerate() {
+                let mut column_flags = stripe.here.mid[col].get();
                 if (column_flags | (column_flags >> PI_TO_SIGMA)) & ALL_SIGMA == ALL_SIGMA {
-                    self.flags[index] = column_flags & !ALL_PI;
+                    stripe.here.mid[col].set(column_flags & !ALL_PI);
                     continue;
                 }
                 if column_flags == 0 {
@@ -394,62 +544,198 @@ impl<const DIST: bool> Passes<'_, DIST> {
                     // No row is significant or visited yet, so every row after the first is coded.
                     match first {
                         0 => {
-                            change += self.cleanup_first::<0>(&mut coder, index, lanes, plane, &mut column_flags);
-                            change +=
-                                self.cleanup_lane::<1>(&mut coder, index, lanes[1], plane, ALL_ROWS, &mut column_flags);
-                            change +=
-                                self.cleanup_lane::<2>(&mut coder, index, lanes[2], plane, ALL_ROWS, &mut column_flags);
-                            change +=
-                                self.cleanup_lane::<3>(&mut coder, index, lanes[3], plane, ALL_ROWS, &mut column_flags);
+                            change += Self::cleanup_first::<0, SHORT>(
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes,
+                                plane,
+                                &mut column_flags,
+                            );
+                            change += Self::cleanup_lane::<1, SHORT>(
+                                zero_context,
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes[1],
+                                plane,
+                                ALL_ROWS,
+                                &mut column_flags,
+                            );
+                            change += Self::cleanup_lane::<2, SHORT>(
+                                zero_context,
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes[2],
+                                plane,
+                                ALL_ROWS,
+                                &mut column_flags,
+                            );
+                            change += Self::cleanup_lane::<3, SHORT>(
+                                zero_context,
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes[3],
+                                plane,
+                                ALL_ROWS,
+                                &mut column_flags,
+                            );
                         }
                         1 => {
-                            change += self.cleanup_first::<1>(&mut coder, index, lanes, plane, &mut column_flags);
-                            change +=
-                                self.cleanup_lane::<2>(&mut coder, index, lanes[2], plane, ALL_ROWS, &mut column_flags);
-                            change +=
-                                self.cleanup_lane::<3>(&mut coder, index, lanes[3], plane, ALL_ROWS, &mut column_flags);
+                            change += Self::cleanup_first::<1, SHORT>(
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes,
+                                plane,
+                                &mut column_flags,
+                            );
+                            change += Self::cleanup_lane::<2, SHORT>(
+                                zero_context,
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes[2],
+                                plane,
+                                ALL_ROWS,
+                                &mut column_flags,
+                            );
+                            change += Self::cleanup_lane::<3, SHORT>(
+                                zero_context,
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes[3],
+                                plane,
+                                ALL_ROWS,
+                                &mut column_flags,
+                            );
                         }
                         2 => {
-                            change += self.cleanup_first::<2>(&mut coder, index, lanes, plane, &mut column_flags);
-                            change +=
-                                self.cleanup_lane::<3>(&mut coder, index, lanes[3], plane, ALL_ROWS, &mut column_flags);
+                            change += Self::cleanup_first::<2, SHORT>(
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes,
+                                plane,
+                                &mut column_flags,
+                            );
+                            change += Self::cleanup_lane::<3, SHORT>(
+                                zero_context,
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes[3],
+                                plane,
+                                ALL_ROWS,
+                                &mut column_flags,
+                            );
                         }
-                        _ => change += self.cleanup_first::<3>(&mut coder, index, lanes, plane, &mut column_flags),
+                        _ => {
+                            change += Self::cleanup_first::<3, SHORT>(
+                                &stripe,
+                                &mut coder,
+                                col,
+                                lanes,
+                                plane,
+                                &mut column_flags,
+                            )
+                        }
                     }
                 } else {
-                    // A row is coded when it is neither significant nor visited, a set fixed at the column's
-                    // start: coding a row changes that row's own significance mark and the neighbour marks of the
-                    // others, never another row's own marks.
                     let rows = !((column_flags >> 4) | (column_flags >> 21)) & ALL_ROWS;
-                    change += self.cleanup_lane::<0>(&mut coder, index, lanes[0], plane, rows, &mut column_flags);
-                    change += self.cleanup_lane::<1>(&mut coder, index, lanes[1], plane, rows, &mut column_flags);
-                    change += self.cleanup_lane::<2>(&mut coder, index, lanes[2], plane, rows, &mut column_flags);
-                    change += self.cleanup_lane::<3>(&mut coder, index, lanes[3], plane, rows, &mut column_flags);
+                    change += Self::cleanup_lane::<0, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        lanes[0],
+                        plane,
+                        rows,
+                        &mut column_flags,
+                    );
+                    change += Self::cleanup_lane::<1, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        lanes[1],
+                        plane,
+                        rows,
+                        &mut column_flags,
+                    );
+                    change += Self::cleanup_lane::<2, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        lanes[2],
+                        plane,
+                        rows,
+                        &mut column_flags,
+                    );
+                    change += Self::cleanup_lane::<3, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        lanes[3],
+                        plane,
+                        rows,
+                        &mut column_flags,
+                    );
                 }
-                self.flags[index] = column_flags & !ALL_PI;
+                stripe.here.mid[col].set(column_flags & !ALL_PI);
             }
         }
-        let rows = partial.len() / self.width;
+        let rows = partial.len() / width;
         if rows != 0 {
-            let base = self.stripe_base(self.height / 4);
-            // The visited marks of this stripe's real rows; the padding rows stay marked.
+            let stripe = Self::stripe(self.flags, width, if SHORT { 0 } else { self.height / 4 });
             let real_pi = ALL_PI & !(u32::MAX << (21 + rows * 3));
-            for (column, lanes) in partial.chunks_exact(rows).enumerate() {
-                let index = base + column;
-                let mut column_flags = self.flags[index];
+            for (col, lanes) in partial.chunks_exact(rows).take(width).enumerate() {
+                let mut column_flags = stripe.here.mid[col].get();
                 if (column_flags | (column_flags >> PI_TO_SIGMA)) & ALL_SIGMA == ALL_SIGMA {
-                    self.flags[index] = column_flags & !real_pi;
+                    stripe.here.mid[col].set(column_flags & !real_pi);
                     continue;
                 }
                 let candidates = !((column_flags >> 4) | (column_flags >> 21)) & ALL_ROWS;
-                change += self.cleanup_lane::<0>(&mut coder, index, lanes[0], plane, candidates, &mut column_flags);
+                change += Self::cleanup_lane::<0, SHORT>(
+                    zero_context,
+                    &stripe,
+                    &mut coder,
+                    col,
+                    lanes[0],
+                    plane,
+                    candidates,
+                    &mut column_flags,
+                );
                 if let Some(&sample) = lanes.get(1) {
-                    change += self.cleanup_lane::<1>(&mut coder, index, sample, plane, candidates, &mut column_flags);
+                    change += Self::cleanup_lane::<1, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        sample,
+                        plane,
+                        candidates,
+                        &mut column_flags,
+                    );
                 }
                 if let Some(&sample) = lanes.get(2) {
-                    change += self.cleanup_lane::<2>(&mut coder, index, sample, plane, candidates, &mut column_flags);
+                    change += Self::cleanup_lane::<2, SHORT>(
+                        zero_context,
+                        &stripe,
+                        &mut coder,
+                        col,
+                        sample,
+                        plane,
+                        candidates,
+                        &mut column_flags,
+                    );
                 }
-                self.flags[index] = column_flags & !real_pi;
+                stripe.here.mid[col].set(column_flags & !real_pi);
             }
         }
         let kept = coder.finish();
@@ -458,8 +744,27 @@ impl<const DIST: bool> Passes<'_, DIST> {
     }
 }
 
+/// Encode a viewer-profile code-block into `workspace` without copying to an owned `Block`.
+/// Returns `(numbps, byte_len)`; active passes live in `workspace.encoded_passes()` and codeword bytes in
+/// `workspace.encoded_bytes(byte_len)`.
+pub(super) fn encode_raw(
+    workspace: &mut Workspace,
+    samples_i32: &[i32],
+    width: usize,
+    height: usize,
+    params: T1Params,
+    all_passes: bool,
+) -> Result<(u32, usize), Error> {
+    if all_passes {
+        encode_in_place::<false>(workspace, samples_i32, width, height, params)
+    } else {
+        encode_in_place::<true>(workspace, samples_i32, width, height, params)
+    }
+}
+
 /// Encode a viewer-profile code-block. The signed fixed-point input is in stripe-column order. Every pass carries
 /// its weighted distortion decrease (the bench and oracle contract).
+#[cfg(any(test, feature = "bench-internals"))]
 pub(super) fn encode(
     workspace: &mut Workspace,
     samples_i32: &[i32],
@@ -471,9 +776,7 @@ pub(super) fn encode(
     encode_with::<true>(workspace, samples_i32, width, height, params, output)
 }
 
-/// Encode a code-block of a request that keeps every pass: the passes' symbols, rates, lengths and terminations are
-/// those of [`encode`], but no distortion is measured and every pass's `distortion_dec` is zero. Only the packet
-/// writer reads it, and it reads none when each layer takes all the passes.
+#[cfg(test)]
 pub(super) fn encode_all_passes(
     workspace: &mut Workspace,
     samples_i32: &[i32],
@@ -485,6 +788,7 @@ pub(super) fn encode_all_passes(
     encode_with::<false>(workspace, samples_i32, width, height, params, output)
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 fn encode_with<const DIST: bool>(
     workspace: &mut Workspace,
     samples_i32: &[i32],
@@ -493,15 +797,38 @@ fn encode_with<const DIST: bool>(
     params: T1Params,
     output: &mut Block,
 ) -> Result<(), Error> {
+    output.numbps = 0;
+    output.data.clear();
+    output.passes.clear();
+    let (numbps, len) = encode_in_place::<DIST>(workspace, samples_i32, width, height, params)?;
+    output.numbps = numbps;
+    if len == 0 && workspace.passes.is_empty() {
+        return Ok(());
+    }
+    output.data.try_reserve_exact(len).map_err(|_| memory_error())?;
+    output
+        .passes
+        .try_reserve_exact(workspace.passes.len())
+        .map_err(|_| memory_error())?;
+    output.data.extend_from_slice(&workspace.bytes[1..1 + len]);
+    output.passes.extend_from_slice(&workspace.passes);
+    Ok(())
+}
+
+fn encode_in_place<const DIST: bool>(
+    workspace: &mut Workspace,
+    samples_i32: &[i32],
+    width: usize,
+    height: usize,
+    params: T1Params,
+) -> Result<(u32, usize), Error> {
     if width > MAX_SIDE || height > MAX_SIDE || samples_i32.len() != width * height || params.orientation > 3 {
         return Err(Error::new(
             ErrorKind::Argument,
             "Invalid encoder code-block dimensions or orientation\n",
         ));
     }
-    output.numbps = 0;
-    output.data.clear();
-    output.passes.clear();
+    workspace.passes.clear();
     reserve_buffer(&mut workspace.samples, samples_i32.len())?;
     let data = &mut workspace.samples[..samples_i32.len()];
     let mut maximum = 0;
@@ -511,29 +838,27 @@ fn encode_with<const DIST: bool>(
         *dest = magnitude | (u32::from(value < 0) << 31);
     }
     if maximum == 0 {
-        return Ok(());
+        return Ok((0, 0));
     }
     // Fractions below one step retain OpenJPEG's wrapped numbps field but emit no passes.
     let numbps = (u32::BITS - maximum.leading_zeros()).wrapping_sub(FRACTIONAL_BITS);
-    output.numbps = numbps;
     if !(1..=31 - FRACTIONAL_BITS).contains(&numbps) {
-        return Ok(());
+        return Ok((numbps, 0));
     }
 
     let flag_count = (width + 2) * (height.div_ceil(4) + 2);
     debug_assert!(flag_count <= MAX_FLAGS);
+    let byte_cap = code_capacity(samples_i32.len());
+    let pair_cap = pair_capacity(samples_i32.len());
     reserve_buffer(&mut workspace.flags, flag_count)?;
-    reserve_buffer(&mut workspace.bytes, CODE_CAPACITY)?;
-    reserve_buffer(&mut workspace.pairs, MAX_SAMPLES)?;
-    let pairs: &mut PairList = (&mut workspace.pairs[..MAX_SAMPLES])
-        .try_into()
-        .expect("a pair list is as long as the largest block");
-    workspace.passes.clear();
+    reserve_buffer(&mut workspace.bytes, byte_cap)?;
+    reserve_buffer(&mut workspace.pairs, pair_cap)?;
+    let pairs = &mut workspace.pairs[..pair_cap];
     workspace
         .passes
         .try_reserve_exact(MAX_PASSES)
         .map_err(|_| memory_error())?;
-    let mut coder = Encoder::new(&mut workspace.bytes);
+    let mut coder = Encoder::new(&mut workspace.bytes[..byte_cap]);
     let mut passes = Passes::<DIST> {
         data,
         flags: &mut workspace.flags[..flag_count],
@@ -541,7 +866,12 @@ fn encode_with<const DIST: bool>(
         height,
         zero_context: &ZERO_CONTEXT.as_chunks::<512>().0[usize::from(params.orientation)],
     };
-    passes.initialize();
+    let short = height <= SHORT_HEIGHT;
+    if short {
+        passes.initialize::<true>();
+    } else {
+        passes.initialize::<false>();
+    }
     let mut step_size = f64::from(params.step_size);
     if !params.reversible {
         step_size /= match params.orientation {
@@ -562,10 +892,12 @@ fn encode_with<const DIST: bool>(
         let context = Plane::<DIST>::new(plane);
         let first = if plane == numbps - 1 { 2 } else { 0 };
         for pass_index in first..3 {
-            let decrease = match pass_index {
-                0 => passes.significance(&mut coder, context),
-                1 => passes.refine(&mut coder, context, pairs),
-                _ => passes.cleanup(&mut coder, context),
+            let decrease = match (pass_index, short) {
+                (0, true) => passes.significance::<true>(&mut coder, context),
+                (0, false) => passes.significance::<false>(&mut coder, context),
+                (1, _) => passes.refine(&mut coder, context, pairs),
+                (_, true) => passes.cleanup::<true>(&mut coder, context),
+                (_, false) => passes.cleanup::<false>(&mut coder, context),
             };
             if DIST {
                 let mut weighted = weight * f64::from(1 << plane);
@@ -607,15 +939,7 @@ fn encode_with<const DIST: bool>(
         pass.len = pass.rate.wrapping_sub(previous_rate);
         previous_rate = pass.rate;
     }
-    let len = total_rate as usize;
-    output.data.try_reserve_exact(len).map_err(|_| memory_error())?;
-    output
-        .passes
-        .try_reserve_exact(workspace.passes.len())
-        .map_err(|_| memory_error())?;
-    output.data.extend_from_slice(&workspace.bytes[1..1 + len]);
-    output.passes.extend_from_slice(&workspace.passes);
-    Ok(())
+    Ok((numbps, total_rate as usize))
 }
 
 #[cfg(test)]
