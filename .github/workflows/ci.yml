@@ -195,13 +195,21 @@ jobs:
           - cpu: x86-64-v3
             rustflags: -C target-cpu=x86-64-v3
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      NJ2K_TESTDATA: ${{ github.workspace }}/.testdata/openjpeg-data
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Conformance data (cache)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .testdata/openjpeg-data
+          key: openjpeg-data-conformance-${{ hashFiles('tools/fetch_testdata.py') }}-${{ runner.os }}
+      - name: Conformance data (fetch)
+        run: python -I tools/fetch_testdata.py
       - name: Toolchain
         run: rustup show
       - name: Build cache
@@ -213,6 +221,8 @@ jobs:
             fuzz
       - name: Pure-Rust test kit
         run: cargo test --release -p neo-j2k-testkit --locked
+      - name: Direct ISO/IEC 15444-4 conformance
+        run: cargo test --release -p neo-j2k --test conformance --locked
       - name: Benchmark crate
         run: cargo test --release -p neo-j2k-bench --locked
       - name: Native reference replay
@@ -242,7 +252,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 90ff1d21abac019745ea4fb7d8d985fa399f0354 # neo-j2k PR #44 (encode and decode hot-path parity) on main b9b8c4c, for validation
+          ref: 813408cc637225ae6e80b2c3d5a3ff0e0711c6cd # neo-j2k main (PR #45: 4T encode scaling, AVX2 forward 9/7 & MCT, openjp2 shared pool)
           persist-credentials: false
           path: cpp
       - name: Conformance data (cache)
@@ -299,7 +309,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 90ff1d21abac019745ea4fb7d8d985fa399f0354 # neo-j2k PR #44 (encode and decode hot-path parity) on main b9b8c4c, for validation
+          ref: 813408cc637225ae6e80b2c3d5a3ff0e0711c6cd # neo-j2k main (PR #45: 4T encode scaling, AVX2 forward 9/7 & MCT, openjp2 shared pool)
           persist-credentials: false
           path: cpp
       - name: C++ toolchain
@@ -390,7 +400,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 90ff1d21abac019745ea4fb7d8d985fa399f0354 # neo-j2k PR #44 (encode and decode hot-path parity) on main b9b8c4c, for validation
+          ref: 813408cc637225ae6e80b2c3d5a3ff0e0711c6cd # neo-j2k main (PR #45: 4T encode scaling, AVX2 forward 9/7 & MCT, openjp2 shared pool)
           persist-credentials: false
           path: cpp
       - name: Rust (rust-toolchain.toml)

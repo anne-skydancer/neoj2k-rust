@@ -13,6 +13,7 @@
 //! - [`generate`]: the generator, the long code-block shapes and the chunk split of the Tier-1 tests;
 //! - [`mqng`]: the C++ repository's Tier-1 code-block dumps ("MQNG" files), read from a checkout of it;
 //! - [`pgx`]: the PGX reader of the conformance images;
+//! - [`tiff`]: the baseline TIFF reader of the Annex G JP2 conformance images;
 //! - [`pool`]: a test executor, `std::thread::scope` based, whose caller runs jobs too;
 //! - [`files`]: inputs, the repository's folders and the tests' temporary folder.
 //!
@@ -30,4 +31,5 @@ pub mod pool;
 pub mod reference;
 pub mod request;
 pub mod scan;
+pub mod tiff;
 pub mod viewer;

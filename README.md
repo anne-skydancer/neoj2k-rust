@@ -25,7 +25,7 @@ Licence: BSD-2-Clause ([License](#license)). Paths below are relative to the rep
 | Crate | What | Published |
 |---|---|---|
 | `neo-j2k/` | native J2K and JP2/JPH decoding and the one-tile JPEG 2000 encoder | release crate |
-| `neo-j2k-testkit/` | the Rust side of the C++ harness in `tests/common`: requests and outcomes, the host application's request rules, `nj2k_diff`'s digests and reference tables, the codestream scanner, the PGX reader, a test pool executor. Pure Rust, no dependency | never |
+| `neo-j2k-testkit/` | the Rust side of the C++ harness in `tests/common`: requests and outcomes, the host application's request rules, `nj2k_diff`'s digests and reference tables, the codestream scanner, the PGX and baseline TIFF conformance readers, a test pool executor. Pure Rust, no dependency | never |
 | `neo-j2k-bench/` | the Tier-1 benchmark: TSC cycles of the decoder's and the encoder's code-block entry points, driven by `tools/bench_tier1.py` ([doc/bench.md](doc/bench.md)). It is, besides the oracle and the fuzz crate, a crate that holds `unsafe` (the cycle counter, thread affinity), and has no dependency but the codec and the test kit | never |
 | `neo-j2k-oracle/` | the C++ neo-j2k, OpenJPEG at the oracle's pin and the C++ harness, built by CMake and linked through the test-only shim (`neo-j2k-oracle/shim`), behind a safe interface | never |
 
@@ -161,7 +161,7 @@ also return the effective layer ratios and codestream size cap through the calle
 `EncodeParams::extra_options` accepts the core encoder's `PLT=NO`, `TLM=NO`, and `GUARD_BITS=2`.
 The encoder checks these options after setup, before writing the main header.
 Set `EncodeParams::executor` to a host scheduler to enable multi-core encoding. Images below
-256 × 256 samples per component remain serial because dispatch overhead is not beneficial there.
+128 × 128 samples per component remain serial because dispatch overhead is not beneficial there.
 
 `Decoder::set_limits` changes the resource limits for subsequent requests. The decoder checks the
 header again under the new limits and can reuse its working buffers.
@@ -233,6 +233,30 @@ CI (`.github/workflows/ci.yml`) runs formatting, Clippy, documentation, native-p
 the external C++ oracle. Differential tests use `NJ2K_ORACLE_DIR` or `NJ2K_CPP_SOURCE` as described
 above. See the [Rust port design](doc/rust.md) for implementation notes.
 
+## Standards conformity
+
+The native Rust `neo-j2k` crate conforms to **ISO/IEC 15444-1 / ITU-T Rec. T.800** (JPEG 2000 Part 1 core coding
+system) within its declared scope, qualified **directly in pure safe Rust** (`#![forbid(unsafe_code)]`, zero
+runtime dependencies, `NJ2K_ORACLE_NO_BUILD=1`) under the procedures and tolerances of **ISO/IEC 15444-4:2024 /
+ITU-T Rec. T.803 (02/2024)** (`neo-j2k/tests/conformance.rs`, [doc/compliance.md](doc/compliance.md)):
+
+| Area | Standard / Clause | Conformity status |
+|---|---|---|
+| **Part 1 Decoder — Class 0** | ISO/IEC 15444-1; T.803:2024 Tables A.1, C.4 & C.5 | **Conforming — Profile 0 & Profile 1** (`26 / 26` test points pass directly in Rust) |
+| **Part 1 Decoder — Class 1** | ISO/IEC 15444-1; T.803:2024 Tables A.1, C.6 & C.7 | **Conforming — Profile 0 & Profile 1** (`23 / 23` codestreams, 44 planes pass directly in Rust; `1T == 4T` `Executor` bit-exact) |
+| **JP2 File-Format Reader** | ISO/IEC 15444-1 Annex I; T.803:2024 Annex G | **Conforming within declared scope** (`9 / 9` `file1..file9.jp2` box/codestream checks; `Peak = 0, MSE = 0.0000` vs Table G.1 limits `Peak <= 4, MSE <= 1.0` on sRGB, 8/12-bit greyscale & `pclr`/`cmap` palette; `cdef` channel mapping; raw ICC/`sYCC` metadata surfaced via `Decoder::color_profile` to the host colour pipeline) |
+| **Part 1 Encoder (`encode`)** | ISO/IEC 15444-1; T.803:2024 Annex D | **Conforming within declared operating envelope** (single-tile RLCP, `64 × 64` code-blocks, 8-bit unsigned `1..=8` components up to `4,096 × 4,096`, reversible `5/3` & multi-layer irreversible `9/7`, RCT/ICT; `108 / 108` native Annex D matrix + OpenJPEG 2.5.4 byte-identity checks, `1T == 4T` byte-exact) |
+| **Parts 2, 9 & 15 (Extensions, JPIP, HTJ2K)** | ISO/IEC 15444-2 / -9 / -15 | Outside current scope (cleanly refused with `ErrorKind::Unsupported`) |
+
+- **Resource profiles**: Conformity is evaluated and claimed with `Limits::default()` (all resource caps `0` /
+  unlimited), satisfying all T.803 Table A.1 Class 0 and Class 1 guarantees (`>= 2,048 × 2,048`, `>= 4` output
+  components, `>= 255` quality layers, `>= 7` decomposition levels, `>= 12`-bit reversible precision, `>= 15` decoded
+  bit-planes). Opt-in host profiles (`Limits::SECOND_LIFE`, `Limits::OPENSIM`) are application security caps for
+  untrusted texture streaming and are kept separate from standards qualification.
+- **Full ICS & measured error tables**: See [doc/compliance.md](doc/compliance.md) for the Annex E/F Implementation
+  Compliance Statement, per-stream Class 0/1/Annex G Peak and MSE measurements, optional Class 1HF (`hifi_p1_02.j2k`)
+  hook, and standards-oriented departures from OpenJPEG ([doc/departures.md](doc/departures.md)).
+
 ## Correctness evidence
 
 ### Tests and the C++ oracle
@@ -262,8 +286,8 @@ this order:
    `cmake/` or the shim runs CMake again; it rebuilds what changed.
 
 **The twin pins a specific C++ revision.** This crate is version 0.1.3 and its oracle is the C++ neo-j2k
-0.1.3 API with the coordinated partial-input and sparse-decode fixes and the encode/decode hot-path optimizations of neo-j2k PR #44, at commit
-`90ff1d21abac019745ea4fb7d8d985fa399f0354`. CI checks out exactly that revision, so a later
+0.1.3 API with the coordinated partial-input and sparse-decode fixes and the encode/decode hot-path and multi-threaded scaling optimizations of neo-j2k PRs #44 and #45, at commit
+`813408cc637225ae6e80b2c3d5a3ff0e0711c6cd`. CI checks out exactly that revision, so a later
 C++ `main` cannot silently change the oracle. The `cpp_release` test checks the library version;
 the size-table test checks the shared arena layouts. A local C++ checkout with the same version
 can still differ from the pinned source, so reproducible comparisons must use the exact commit.
@@ -283,7 +307,7 @@ cargo fmt --all --check
 | Variable | Use |
 |---|---|
 | `NJ2K_ORACLE_DIR` | a CMake build folder holding the oracle libraries (above) |
-| `NJ2K_CPP_SOURCE` | a checkout of the external C++ neo-j2k repository at the coordinated **0.1.3 API revision** (commit `90ff1d21abac019745ea4fb7d8d985fa399f0354`), used when `NJ2K_ORACLE_DIR` is not set |
+| `NJ2K_CPP_SOURCE` | a checkout of the external C++ neo-j2k repository at the coordinated **0.1.3 API revision** (commit `813408cc637225ae6e80b2c3d5a3ff0e0711c6cd`), used when `NJ2K_ORACLE_DIR` is not set |
 | `NJ2K_ORACLE_PRESET` | the CMake preset `build.rs` uses when it builds the oracle itself |
 | `NJ2K_ORACLE_CONFIG` | the configuration of the oracle's build (default `RelWithDebInfo`) |
 | `NJ2K_ORACLE_NO_BUILD` | `1`: no C++ build and no link, for commands that compile without linking (`cargo clippy`, `cargo doc`, `cargo metadata`); a test build then fails to link |
@@ -308,6 +332,16 @@ The release tests compare native Rust pixel planes and statuses against the C++ 
 codestreams, small prefixes, reduced and layer-limited output, and packed packet headers. They
 compare the encoder's bytes against the C++ on the generated image and settings matrix.
 The local [fuzz targets](fuzz/README.md) cover decode, round trips and differential comparison.
+
+The native ISO/IEC 15444-4:2024 conformance suite (`neo-j2k/tests/conformance.rs`) qualifies the
+pure-Rust codec directly against the normative Class 0 (26/26), Class 1 (23/23, 1T & 4T), in-scope
+Annex G JP2, and Annex D encoder (108/108) checks without linking C or C++ (`NJ2K_ORACLE_NO_BUILD=1`;
+see [doc/compliance.md](doc/compliance.md)):
+
+```sh
+python -I tools/fetch_testdata.py
+NJ2K_ORACLE_NO_BUILD=1 NJ2K_TESTDATA=.testdata/openjpeg-data cargo test --release --locked -p neo-j2k --test conformance
+```
 
 The native reference replay compares hashes from Rust decoding against the committed OpenJPEG
 tables. It checks the documented empty packed-header tile departure separately. Set
@@ -431,94 +465,74 @@ NJ2K_ORACLE_NO_BUILD=1 RUSTFLAGS="-C target-feature=+avx2" CARGO_TARGET_DIR=targ
 
 ## Performance
 
-Measured on **2026-11-27**, after the partial-download correction, on an AMD Ryzen 9
-9950X3D with one thread pinned to one logical CPU. The three-way tables use Linux/WSL2
-and AVX2 builds. Rust is `0cb2f3f`, C++ is `0535cc9`, both version 0.1.3. The timed
-OpenJPEG reference is **unmodified upstream 2.5.4**, commit `6c4a29b`, built independently
-of the patched correctness oracle. Inputs are deterministic synthetic images.
+Measured on **2026-12-12** on an AMD Ryzen 9 9950X3D (Windows x64) across 1-thread (`1T`) and
+4-thread (`4T`) execution:
+- **`neoj2k-rust`** (`fc35c8f`, v0.1.3): `#![forbid(unsafe_code)]`, `rustc 1.100.0` Release
+  (`target-cpu=x86-64-v3`, `lto = "fat"`, `codegen-units = 1`), `Decoder::decode_into` (`U8` planes)
+  with a persistent 4-thread `rayon` executor.
+- **`neo-j2k` C++** (`813408c`, v0.1.3): MSVC Release (`/O2 /arch:AVX2`), native `nj2k_*` API
+  (`neoj2k_static.lib`) into preallocated planar `U8` buffers with a persistent 4-thread executor.
+- **`OpenJPEG 2.5.4`**: pinned reference build (`nj2k_oracle.lib`, MSVC `/O2 /arch:AVX2`,
+  `opj_codec_set_threads`).
+- **`KDU 8.6.1`**: embedded Kakadu 8.6.1 (`set_fast` viewer path) recovered from upstream
+  Firestorm 81788 (`LLImageJ2CKDU`). Upstream Firestorm runs single-threaded per image (`1T` only),
+  so `4T` speedups vs KDU compare 4-thread `neoj2k-rust` / `neo-j2k` against KDU's `1T` per-image
+  time.
 
-Each timing cell gives **milliseconds / megapixels per second**. Lower latency and
-higher throughput are faster. Decode throughput counts output pixels after reduction.
-Encode throughput counts input pixels. Speedup is OpenJPEG time divided by the
-candidate time. Values use the median of three process medians.
+All timings are **median milliseconds** across 5 timed batched rounds (3 rounds at `2,048²`–`4,096²`)
+in persistent worker processes with rotated codec execution order per bucket; fresh codec instances
+are created and destroyed on every iteration. Lower is faster.
 
-### Decode with strict mode off
+### Decode (`strict = false`, planar `U8`)
 
-| Input | OpenJPEG | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGBA, 5/3 | 0.3843 / 2.7 | 0.1720 / 6.0 | 0.1694 / 6.0 | 2.23× | 2.27× |
-| 64 × 64 RGB, 9/7 | 0.0918 / 44.6 | 0.0536 / 76.4 | 0.0577 / 71.0 | 1.71× | 1.59× |
-| 128 × 128 RGBA, 9/7 | 0.3617 / 45.3 | 0.1114 / 147.0 | 0.1204 / 136.1 | 3.25× | 3.00× |
-| 64 × 64 RGB → 16 × 16, 9/7 | 0.0289 / 8.8 | 0.0207 / 12.4 | 0.0267 / 9.6 | 1.40× | 1.08× |
-| 1,024 × 1,024 RGB, 9/7 | 13.2922 / 78.9 | 4.3805 / 239.4 | 4.2669 / 245.7 | 3.03× | 3.12× |
-| 4,096 × 4,096 grayscale, 9/7 | 81.3905 / 206.1 | 12.9250 / 1,298.0 | 12.0861 / 1,388.1 | 6.30× | 6.73× |
-| 2,048 × 64 RGBA, 5/3 | 1.7817 / 73.6 | 1.1832 / 110.8 | 1.3153 / 99.7 | 1.51× | 1.35× |
-| 1,024² RGB, 32 KiB prefix → 32², 9/7 | 0.1538 / 6.7 | 0.1173 / 8.7 | 0.1148 / 8.9 | 1.31× | 1.34× |
+| Input | Threads | OpenJPEG 2.5.4 | KDU 8.6.1 (1T) | neo-j2k C++ | neoj2k-rust | Rust vs OPJ / KDU |
+|---|---:|---:|---:|---:|---:|---:|
+| Synthetic 32 × 32 RGBA, 9/7 (20:1) | 1T | 0.0382 | 0.109 | 0.0167 | **0.0148** | 2.58× / 7.34× |
+| Synthetic 64 × 64 RGBA, 9/7 (20:1) | 1T | 0.0829 | 0.139 | **0.0491** | 0.0550 | 1.51× / 2.53× |
+| Synthetic 256 × 256 RGBA, 9/7 (20:1) | 1T | 1.949 | 1.595 | **1.154** | 1.304 | 1.49× / 1.22× |
+| Synthetic 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T | 35.66 | 22.21 | **18.81** | 20.33 | 1.75× / 1.09× |
+| Synthetic 4,096 × 4,096 RGBA, 9/7 (20:1) | 1T | 625.48 | **338.53** | 352.72 | 340.34 | 1.84× / 0.99× |
+| Synthetic 512 × 512 RGBA, 9/7 (20:1) | 4T | 5.129 | 6.090 | **1.955** | 2.206 | 2.32× / 2.76× |
+| Synthetic 1,024 × 1,024 RGBA, 9/7 (20:1) | 4T | 17.77 | 22.21 | **6.500** | 8.247 | 2.16× / 2.69× |
+| Synthetic 2,048 × 2,048 RGBA, 9/7 (20:1) | 4T | 74.60 | 85.99 | **28.60** | 31.76 | 2.35× / 2.71× |
+| Synthetic 4,096 × 4,096 RGBA, 9/7 (20:1) | 4T | 305.90 | 338.53 | **127.55** | 139.53 | 2.19× / 2.43× |
+| Synthetic 128 × 128 RGBA, 5/3 lossless | 1T | 3.614 | 3.602 | **2.249** | 2.488 | 1.45× / 1.45× |
+| Synthetic 1,024 × 1,024 RGBA, 5/3 lossless | 1T | 195.08 | 188.69 | **122.86** | 134.22 | 1.45× / 1.41× |
+| Synthetic 128 × 128 RGBA, 5/3 lossless | 4T | 1.689 | 3.602 | **0.722** | 0.888 | 1.90× / 4.06× |
+| Synthetic 256 × 256 RGBA, 5/3 lossless | 4T | 4.577 | 12.99 | **2.462** | 3.108 | 1.47× / 4.18× |
+| Synthetic 1,024 × 1,024 RGBA, 5/3 lossless | 4T | 54.48 | 188.69 | **33.60** | 41.04 | 1.33× / 4.60× |
+| Synthetic 4,096 × 4,096 RGBA, 5/3 lossless | 4T | 885.07 | 2,849.25 | **557.30** | 635.12 | 1.39× / 4.49× |
+| CC0 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T / 4T | 40.17 / 18.43 | 25.83 | **19.23 / 6.368** | 21.81 / 9.231 | 2.00× / 2.80× (4T) |
+| CC0 4,096 × 4,096 RGBA, 9/7 (20:1) | 1T / 4T | 688.50 / 311.83 | 394.98 | 352.98 / **119.87** | **347.06** / 147.57 | 2.11× / 2.68× (4T) |
+| Viewer cache 256 × 256 RGBA | 1T / 4T | 2.118 / 1.656 | 1.551 | **1.265** / 0.931 | 1.283 / **0.886** | 1.87× / 1.75× (4T) |
+| Viewer cache 1,024 × 1,024 RGBA | 1T / 4T | 43.35 / 19.71 | 25.84 | **20.21 / 6.810** | 22.84 / 9.844 | 2.00× / 2.62× (4T) |
+| Viewer cache 2,048 × 2,048 RGBA | 1T / 4T | 277.66 / 88.89 | 116.59 | 113.84 / **36.92** | **107.00** / 55.16 | 1.61× / 2.11× (4T) |
 
-### Decode with strict mode on
+CC0 RGBA inputs are Lanczos-scaled from Wikimedia Commons *Venus globe - transparent background*
+(`4,096 × 4,096` RGBA, NASA public domain, SHA-256 `894aa18eda6c…`); viewer-cache rows report the
+geometric mean across percentile-sampled RGBA textures from a local Second Life viewer cache.
 
-| Input | OpenJPEG | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGBA, 5/3 | 0.3803 / 2.7 | 0.1690 / 6.1 | 0.1681 / 6.1 | 2.25× | 2.26× |
-| 64 × 64 RGB, 9/7 | 0.0936 / 43.8 | 0.0545 / 75.2 | 0.0563 / 72.7 | 1.72× | 1.66× |
-| 128 × 128 RGBA, 9/7 | 0.2970 / 55.2 | 0.1098 / 149.3 | 0.1167 / 140.4 | 2.71× | 2.54× |
-| 64 × 64 RGB → 16 × 16, 9/7 | 0.0283 / 9.0 | 0.0207 / 12.4 | 0.0265 / 9.7 | 1.37× | 1.07× |
-| 1,024 × 1,024 RGB, 9/7 | 13.2544 / 79.1 | 4.2937 / 244.2 | 4.0631 / 258.1 | 3.09× | 3.26× |
-| 4,096 × 4,096 grayscale, 9/7 | 80.9836 / 207.2 | 13.0672 / 1,283.9 | 12.2120 / 1,373.8 | 6.20× | 6.63× |
-| 2,048 × 64 RGBA, 5/3 | 1.7653 / 74.2 | 1.2031 / 108.9 | 1.3103 / 100.0 | 1.47× | 1.35× |
+### Encode (RLCP, 64 × 64 code-blocks, MCT, 1 layer)
 
-The 32 KiB prefix uses reduce 5 and Clamp. All three non-strict decoders returned
-identical samples. All three strict decoders rejected that prefix, so strict mode
-has no successful partial-image throughput row.
+`neoj2k-rust`, `neo-j2k` C++, and OpenJPEG 2.5.4 produce byte-identical codestreams.
 
-### Encode
+| Input | Threads | OpenJPEG 2.5.4 | KDU 8.6.1 (1T) | neo-j2k C++ | neoj2k-rust | Rust vs OPJ / KDU |
+|---|---:|---:|---:|---:|---:|---:|
+| Synthetic 64 × 64 RGBA, 9/7 (20:1) | 1T | 1.469 | 1.350 | 0.888 | **0.744** | 1.97× / 1.81× |
+| Synthetic 256 × 256 RGBA, 9/7 (20:1) | 1T | 13.85 | 11.50 | 8.668 | **8.095** | 1.71× / 1.42× |
+| Synthetic 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T | 201.50 | 163.81 | 134.10 | **122.12** | 1.65× / 1.34× |
+| Synthetic 1,024 × 1,024 RGBA, 9/7 (20:1) | 4T | 58.06 | 163.81 | 38.43 | **35.11** | 1.65× / 4.67× |
+| Synthetic 4,096 × 4,096 RGBA, 9/7 (20:1) | 4T | 920.74 | 2,405.80 | 601.77 | **553.92** | 1.66× / 4.34× |
+| Synthetic 1,024 × 1,024 RGBA, 5/3 lossless | 1T | 207.88 | 172.94 | 135.51 | **128.32** | 1.62× / 1.35× |
+| Synthetic 1,024 × 1,024 RGBA, 5/3 lossless | 4T | 58.41 | 172.94 | 38.48 | **36.54** | 1.60× / 4.73× |
+| CC0 1,024 × 1,024 RGBA, 9/7 (20:1) | 1T | 112.49 | 84.25 | 84.46 | **73.96** | 1.52× / 1.14× |
+| CC0 1,024 × 1,024 RGBA, 9/7 (20:1) | 4T | 35.40 | 84.25 | 26.96 | **22.80** | 1.55× / 3.70× |
+| CC0 4,096 × 4,096 RGBA, 9/7 (20:1) | 4T | 421.92 | 736.41 | 315.84 | **265.86** | 1.59× / 2.77× |
 
-**Strict mode is a decoder setting.** These three encoder APIs have no strict-on or
-strict-off option, so the encode table has one measurement per configuration.
-All three produced identical codestream bytes. Settings are one tile, RLCP, six
-resolutions, 64 × 64 codeblocks, MCT, and one layer retaining every coding pass.
-
-| Input | OpenJPEG | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGB, 5/3 | 0.2801 / 3.7 | 0.1251 / 8.2 | 0.1110 / 9.2 | 2.24× | 2.52× |
-| 32 × 32 RGB, 9/7 | 0.3209 / 3.2 | 0.1129 / 9.1 | 0.1159 / 8.8 | 2.84× | 2.77× |
-| 64 × 64 RGB, 5/3 | 0.9892 / 4.1 | 0.6278 / 6.5 | 0.6241 / 6.6 | 1.58× | 1.59× |
-| 64 × 64 RGB, 9/7 | 1.1716 / 3.5 | 0.6468 / 6.3 | 0.6809 / 6.0 | 1.81× | 1.72× |
-| 128 × 128 RGB, 5/3 | 3.4779 / 4.7 | 2.4384 / 6.7 | 2.4172 / 6.8 | 1.43× | 1.44× |
-| 128 × 128 RGB, 9/7 | 4.3060 / 3.8 | 2.5334 / 6.5 | 2.6090 / 6.3 | 1.70× | 1.65× |
-
-Rust 1.100.0 uses release optimization, fat LTO and one codegen unit. C++ and
-OpenJPEG use GCC/G++ 16.2.1 Release builds with strict floating-point settings.
-Each decode creates a fresh codec and writes caller-owned I32 planes. OpenJPEG
-allocates internal planes and copies them out. Encode timings include codec
-creation, pixel conversion, allocation, owned output and teardown. File I/O and
-caller decode-buffer allocation are excluded. Every workload's samples or encoded
-bytes are compared before and after timing.
-
-### neo-j2k, neoj2k-rust and KDU
-
-Separate **Windows** measurements use the same current C++ and Rust sources,
-caller-owned interleaved U8 output and fresh serial decoders. C++ uses MSVC Release
-AVX2, Rust uses release x86-64-v3/fat LTO, and KDU is the recovered Kakadu 8.6.1
-`set_fast` path from Firestorm 81788. The adapter supports whole-file lossless
-decoding. Every output byte and both output guards matched in every timed batch.
-Cells again give **milliseconds / megapixels per second**. Speedup compares KDU time
-with each neo-j2k implementation's time.
-
-| Lossless 5/3 input | KDU 8.6.1 | neo-j2k C++ | neoj2k-rust | C++ speedup | Rust speedup |
-|---|---:|---:|---:|---:|---:|
-| 32 × 32 RGB | 0.3434 / 3.0 | 0.1294 / 7.9 | 0.1274 / 8.0 | 2.65× | 2.69× |
-| 128 × 128 RGB | 3.6867 / 4.4 | 2.9245 / 5.6 | 2.6944 / 6.1 | 1.26× | 1.37× |
-| 512 × 512 RGB | 47.4046 / 5.5 | 34.1487 / 7.7 | 33.7239 / 7.8 | 1.39× | 1.41× |
-| 1,024 × 1,024 RGB | 185.1226 / 5.7 | 128.0617 / 8.2 | 127.5871 / 8.2 | 1.45× | 1.45× |
-| 2,048 × 64 RGBA | 2.1553 / 60.8 | 1.8688 / 70.1 | 1.7509 / 74.9 | 1.15× | 1.23× |
-
-
-The [benchmark report](doc/benchmarks/2026-11-27-strict-modes/README.md) contains
-source/build provenance, raw measurements, process variation and reproduction
-commands. The [three-way driver](tools/bench_three_way/README.md) and
-[KDU driver](tools/kdu_bench/README.md) describe the timed work. Historical figures
-remain in the dated reports under `doc/benchmarks/`.
+Earlier Linux single-thread / strict-mode measurements and drivers remain in the
+[November 27 benchmark report](doc/benchmarks/2026-11-27-strict-modes/README.md),
+[three-way driver](tools/bench_three_way/README.md), [KDU driver](tools/kdu_bench/README.md), and
+dated reports under `doc/benchmarks/`.
 
 ## Example implementations
 

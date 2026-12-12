@@ -77,7 +77,8 @@ pub fn parse_pgx(b: &[u8]) -> Result<Pgx, &'static str> {
     if p >= b.len() || !matches!(b[p], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
         return Err("no whitespace after the header");
     }
-    p += 1; // one whitespace byte ends the header
+    let term = b[p];
+    p += 1; // one whitespace terminator ends the header (\r\n counts as one DOS line break)
     out.depth = depth;
     out.width = w;
     out.height = h;
@@ -90,6 +91,9 @@ pub fn parse_pgx(b: &[u8]) -> Result<Pgx, &'static str> {
     };
     // w and h are below 10^9, so n * bytes_per fits 64 bits
     let n = w.unsigned_abs() as usize * h.unsigned_abs() as usize;
+    if term == b'\r' && p < b.len() && b[p] == b'\n' && b.len() - (p + 1) >= n * bytes_per {
+        p += 1;
+    }
     if b.len() - p < n * bytes_per {
         return Err("samples cut");
     }
@@ -136,6 +140,10 @@ mod tests {
         assert_eq!(p.samples, vec![-128, 127]);
         let p = parse_pgx(b"PG ML 32 1 1 \xff\xff\xff\xff").unwrap();
         assert_eq!(p.samples, vec![-1]);
+        let p = parse_pgx(b"PG ML 8 2 1\r\n\x0a\x2b").unwrap();
+        assert_eq!(p.samples, vec![0x0a, 0x2b]);
+        let p = parse_pgx(b"PG ML 8 1 1\r\x0a").unwrap();
+        assert_eq!(p.samples, vec![0x0a]);
     }
 
     #[test]
