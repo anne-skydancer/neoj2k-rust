@@ -147,10 +147,7 @@ pub(super) fn shift_sample(value: u8, reversible: bool) -> i32 {
     }
 }
 
-pub(super) fn colour_transform(planes: &mut [i32], samples: usize, reversible: bool) {
-    let (red, tail) = planes.split_at_mut(samples);
-    let (green, tail) = tail.split_at_mut(samples);
-    let (blue, _) = tail.split_at_mut(samples);
+pub(super) fn colour_transform_slice(red: &mut [i32], green: &mut [i32], blue: &mut [i32], reversible: bool) {
     if reversible {
         for ((red, green), blue) in red.iter_mut().zip(green).zip(blue) {
             let (r, g, b) = (*red, *green, *blue);
@@ -166,6 +163,13 @@ pub(super) fn colour_transform(planes: &mut [i32], samples: usize, reversible: b
             *blue = to_sample(0.5 * r - 0.41869 * g - 0.08131 * b);
         }
     }
+}
+
+pub(super) fn colour_transform(planes: &mut [i32], samples: usize, reversible: bool) {
+    let (red, tail) = planes.split_at_mut(samples);
+    let (green, tail) = tail.split_at_mut(samples);
+    let (blue, _) = tail.split_at_mut(samples);
+    colour_transform_slice(red, green, blue, reversible);
 }
 
 fn lift_53_split(evens: &mut [i32], odds: &mut [i32]) {
