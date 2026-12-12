@@ -151,7 +151,7 @@ struct WorkerBlock {
     pass_len: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct EncodeWorker {
     tier1: tier1::Workspace,
     zigzag: Vec<i32>,
@@ -159,19 +159,6 @@ struct EncodeWorker {
     passes: Vec<Pass>,
     blocks: Vec<WorkerBlock>,
     error: Option<(usize, Error)>,
-}
-
-impl Default for EncodeWorker {
-    fn default() -> Self {
-        Self {
-            tier1: tier1::Workspace::default(),
-            zigzag: Vec::new(),
-            data: Vec::new(),
-            passes: Vec::new(),
-            blocks: Vec::new(),
-            error: None,
-        }
-    }
 }
 
 struct BlockSink<'a> {
@@ -611,17 +598,18 @@ impl EncodingBuffers {
         }
 
         // Commit into self.blocks / block_data / block_passes in exact 0..count order.
-        let mut loc = vec![(0u16, 0u32); count];
+        let mut loc = Vec::new();
+        resize_with(&mut loc, count, || (0_usize, 0_usize))?;
         for (w_idx, worker) in workers[..width].iter().enumerate() {
             for (b_idx, wb) in worker.blocks.iter().enumerate() {
-                loc[wb.job_index] = (w_idx as u16, b_idx as u32);
+                loc[wb.job_index] = (w_idx, b_idx);
             }
         }
         let block_data = &mut self.block_data;
         let block_passes = &mut self.block_passes;
         for (slot, &(w_idx, b_idx)) in self.blocks.iter_mut().zip(&loc) {
-            let worker = &workers[w_idx as usize];
-            let wb = worker.blocks[b_idx as usize];
+            let worker = &workers[w_idx];
+            let wb = worker.blocks[b_idx];
             Self::append_encoded_block(
                 block_data,
                 block_passes,
