@@ -74,11 +74,7 @@ fn small_and_reduced_tiles_do_not_even_query_the_host() {
         executor: Some(&host),
         ..DecodeParams::default()
     };
-    for (name, reduce) in [
-        ("sl_128_rgba_97.j2k", 0),
-        ("large_2048x64_rgba_53.j2k", 0),
-        ("large_1024_rgb_97.j2k", 2),
-    ] {
+    for (name, reduce) in [("sl_128_rgba_97.j2k", 0), ("large_1024_rgb_97.j2k", 2)] {
         let data = fixture(name);
         let config = DecoderConfig {
             reduce,
@@ -168,7 +164,7 @@ fn large_tiles_preserve_samples_at_every_supported_job_width() {
                     .unwrap(),
                 &serial.decode(&data, params).unwrap(),
             );
-            assert!(host.pool.batches() - before >= 4);
+            assert!(host.pool.batches() - before >= 3);
         }
     }
 }

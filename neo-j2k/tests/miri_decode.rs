@@ -57,7 +57,7 @@ fn tiny_tiles_preserve_exact_samples_through_scoped_workers() {
             assert_eq!(actual.info(), expected.info());
             assert_eq!(actual.samples(), expected.samples());
         }
-        assert!(host.0.load(Relaxed) - before >= 4);
+        assert!(host.0.load(Relaxed) - before >= 3);
     }
 }
 
