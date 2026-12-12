@@ -29,6 +29,8 @@ use std::fmt;
 
 // Let the Miri integration test exercise the same job paths on a tiny image.
 const TILE_SAMPLE_FLOOR: u64 = if cfg!(miri) { 1 } else { 1 << 18 };
+const DENSE_TILE_SAMPLE_FLOOR: u64 = if cfg!(miri) { 1 } else { 1 << 14 };
+const DENSE_TILE_BYTE_FLOOR: usize = if cfg!(miri) { 1 } else { 16 * 1024 };
 const OUTPUT_SAMPLE_FLOOR: usize = if cfg!(miri) { 1 } else { 1 << 16 };
 const CLEAR_BYTE_FLOOR: usize = if cfg!(miri) { size_of::<i32>() } else { 1 << 22 };
 
@@ -810,7 +812,8 @@ impl Components<'_, '_> {
             let destination = direct.unwrap_or(head);
             let mut plane =
                 Reconstruction::prepare(component.clone(), self.blocks, destination, self.direct_owned, zero)?;
-            if u64::from(rect.width()) * u64::from(rect.height()) < TILE_SAMPLE_FLOOR {
+            let area = u64::from(rect.width()) * u64::from(rect.height());
+            if area < TILE_SAMPLE_FLOOR && !(area >= DENSE_TILE_SAMPLE_FLOOR && data.len() >= DENSE_TILE_BYTE_FLOOR) {
                 inverse_component(&mut plane, resolution, data, serial, diagnostics)?;
                 continue;
             }
@@ -987,7 +990,10 @@ impl TileOutput<'_> {
             .filter(|_| {
                 self.tile.comps().iter().zip(self.slot).any(|(component, slot)| {
                     let rect = component.selected_resolution(&self.tile.pool.res);
-                    slot.is_some() && u64::from(rect.width()) * u64::from(rect.height()) >= TILE_SAMPLE_FLOOR
+                    let area = u64::from(rect.width()) * u64::from(rect.height());
+                    slot.is_some()
+                        && (area >= TILE_SAMPLE_FLOOR
+                            || (area >= DENSE_TILE_SAMPLE_FLOOR && data.len() >= DENSE_TILE_BYTE_FLOOR))
                 })
             })
             .and_then(Jobs::new);
