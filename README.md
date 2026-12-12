@@ -25,7 +25,7 @@ Licence: BSD-2-Clause ([License](#license)). Paths below are relative to the rep
 | Crate | What | Published |
 |---|---|---|
 | `neo-j2k/` | native J2K and JP2/JPH decoding and the one-tile JPEG 2000 encoder | release crate |
-| `neo-j2k-testkit/` | the Rust side of the C++ harness in `tests/common`: requests and outcomes, the host application's request rules, `nj2k_diff`'s digests and reference tables, the codestream scanner, the PGX reader, a test pool executor. Pure Rust, no dependency | never |
+| `neo-j2k-testkit/` | the Rust side of the C++ harness in `tests/common`: requests and outcomes, the host application's request rules, `nj2k_diff`'s digests and reference tables, the codestream scanner, the PGX and baseline TIFF conformance readers, a test pool executor. Pure Rust, no dependency | never |
 | `neo-j2k-bench/` | the Tier-1 benchmark: TSC cycles of the decoder's and the encoder's code-block entry points, driven by `tools/bench_tier1.py` ([doc/bench.md](doc/bench.md)). It is, besides the oracle and the fuzz crate, a crate that holds `unsafe` (the cycle counter, thread affinity), and has no dependency but the codec and the test kit | never |
 | `neo-j2k-oracle/` | the C++ neo-j2k, OpenJPEG at the oracle's pin and the C++ harness, built by CMake and linked through the test-only shim (`neo-j2k-oracle/shim`), behind a safe interface | never |
 
@@ -308,6 +308,16 @@ The release tests compare native Rust pixel planes and statuses against the C++ 
 codestreams, small prefixes, reduced and layer-limited output, and packed packet headers. They
 compare the encoder's bytes against the C++ on the generated image and settings matrix.
 The local [fuzz targets](fuzz/README.md) cover decode, round trips and differential comparison.
+
+The native ISO/IEC 15444-4:2024 conformance suite (`neo-j2k/tests/conformance.rs`) qualifies the
+pure-Rust codec directly against the normative Class 0 (26/26), Class 1 (23/23, 1T & 4T), in-scope
+Annex G JP2, and Annex D encoder (108/108) checks without linking C or C++ (`NJ2K_ORACLE_NO_BUILD=1`;
+see [doc/compliance.md](doc/compliance.md)):
+
+```sh
+python -I tools/fetch_testdata.py
+NJ2K_ORACLE_NO_BUILD=1 NJ2K_TESTDATA=.testdata/openjpeg-data cargo test --release --locked -p neo-j2k --test conformance
+```
 
 The native reference replay compares hashes from Rust decoding against the committed OpenJPEG
 tables. It checks the documented empty packed-header tile departure separately. Set
