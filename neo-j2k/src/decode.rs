@@ -725,20 +725,47 @@ impl Components<'_, '_> {
         // All coded regions share an executor batch. A threaded refusal is replayed in
         // codestream order for the same diagnostic and status as a serial Tier-1 decode.
         let mut starts = [0; crate::executor::MAX_JOBS];
-        if blocks::parallel_decode_tile(&mut planes, jobs, workers, data) {
-            if planes.len() <= jobs.width()
-                && let Err(error) =
-                    inverse_coarse_wavelets(&mut planes, &mut starts, jobs, workers, &mut serial.wavelet)
-            {
-                return Some(Err(error));
-            }
-        } else {
+        let parallel_t1_ok = blocks::parallel_decode_tile(&mut planes, jobs, workers, data);
+        if !parallel_t1_ok {
             serial.wavelet.release_parallel_scratch();
             for (plane, _) in &mut planes {
                 if let Err(error) = blocks::decode(plane, data, &mut serial.tier1, diagnostics) {
                     return Some(Err(error));
                 }
             }
+        }
+        // When we have at least as many components as threads (e.g. 4 RGBA components on 4T),
+        // run each component's full inverse wavelet in parallel with zero inter-level barriers!
+        if planes.len() >= jobs.width() && workers.len() >= planes.len() {
+            let mut results = [const { Ok(()) }; crate::executor::MAX_JOBS];
+            let tasks = planes
+                .iter_mut()
+                .zip(&mut *workers)
+                .zip(&mut results)
+                .map(|(((plane, resolution), worker), result)| {
+                    (plane, *resolution as usize + 1, &mut worker.component.wavelet, result)
+                });
+            jobs.run(tasks, |(plane, end, workspace, result)| {
+                *result = inverse_wavelet(plane, 0..end, workspace, None);
+            });
+            for result in results.into_iter().take(planes.len()) {
+                if let Err(error) = result {
+                    if error.kind() == ErrorKind::NoMemory {
+                        *workers = Vec::new();
+                        serial.wavelet.release_parallel_scratch();
+                        return None;
+                    }
+                    return Some(Err(error));
+                }
+            }
+            return Some(Ok(()));
+        }
+        if parallel_t1_ok
+            && planes.len() <= jobs.width()
+            && let Err(error) =
+                inverse_coarse_wavelets(&mut planes, &mut starts, jobs, workers, &mut serial.wavelet)
+        {
+            return Some(Err(error));
         }
         Some(
             planes

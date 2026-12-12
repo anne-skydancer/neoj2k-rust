@@ -139,11 +139,26 @@ struct EncodingBuffers {
     output: Vec<u8>,
 }
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Clone, Copy, Debug)]
+struct WorkerBlock {
+    job_index: usize,
+    numbps: u32,
+    data_start: usize,
+    data_len: usize,
+    pass_start: usize,
+    pass_len: usize,
+}
+
 #[derive(Debug)]
 struct EncodeWorker {
     tier1: tier1::Workspace,
     zigzag: Vec<i32>,
-    result: Result<(u32, usize), Error>,
+    data: Vec<u8>,
+    passes: Vec<Pass>,
+    blocks: Vec<WorkerBlock>,
+    error: Option<(usize, Error)>,
 }
 
 impl Default for EncodeWorker {
@@ -151,7 +166,10 @@ impl Default for EncodeWorker {
         Self {
             tier1: tier1::Workspace::default(),
             zigzag: Vec::new(),
-            result: Ok((0, 0)),
+            data: Vec::new(),
+            passes: Vec::new(),
+            blocks: Vec::new(),
+            error: None,
         }
     }
 }
@@ -338,7 +356,22 @@ impl EncodingBuffers {
         resize_with(&mut self.samples, plane_len * settings.components, || 0)?;
         image.copy_samples(&settings, &mut self.samples);
         if settings.mct {
-            wavelet::colour_transform(&mut self.samples, plane_len, settings.reversible);
+            if let Some(jobs) = jobs {
+                let parts = jobs.width();
+                let chunk = plane_len.div_ceil(parts).max(1);
+                let (red, tail) = self.samples.split_at_mut(plane_len);
+                let (green, tail) = tail.split_at_mut(plane_len);
+                let (blue, _) = tail.split_at_mut(plane_len);
+                let slices = red
+                    .chunks_mut(chunk)
+                    .zip(green.chunks_mut(chunk))
+                    .zip(blue.chunks_mut(chunk));
+                jobs.run(slices, |((r, g), b)| {
+                    wavelet::colour_transform_slice(r, g, b, settings.reversible);
+                });
+            } else {
+                wavelet::colour_transform(&mut self.samples, plane_len, settings.reversible);
+            }
         }
         if settings.resolutions > 1 {
             let line_len = wavelet::scratch_len(settings.width, settings.height, settings.reversible);
@@ -485,28 +518,34 @@ impl EncodingBuffers {
         jobs: Jobs<'_>,
         workers: &mut Vec<EncodeWorker>,
     ) -> Result<(), Error> {
-        let width = jobs.width();
+        let count = self.block_jobs.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let width = jobs.width().min(count);
         resize_with(workers, width, EncodeWorker::default)?;
         let max_samples = self.layout.max_block_samples;
         let max_flags = self.layout.max_block_flags;
-        for worker in &mut *workers {
+        for worker in &mut workers[..width] {
             resize_with(&mut worker.zigzag, max_samples, || 0)?;
             worker.tier1.prepare_for_tile(max_samples, max_flags)?;
+            worker.data.clear();
+            worker.passes.clear();
+            worker.blocks.clear();
+            worker.error = None;
         }
 
         let all_passes = settings.all_passes;
         let samples = &self.samples;
-        let blocks = &mut self.blocks;
-        let block_data = &mut self.block_data;
-        let block_passes = &mut self.block_passes;
         let block_jobs = &self.block_jobs;
-        for (batch, descriptors) in blocks.chunks_mut(width).zip(block_jobs.chunks(width)) {
-            let active = batch.len();
-            for worker in &mut workers[..active] {
-                worker.result = Ok((0, 0));
-            }
-            let parts = workers[..active].iter_mut().zip(descriptors.iter().copied());
-            jobs.run(parts, |(worker, descriptor)| {
+        let next = AtomicUsize::new(0);
+        jobs.run(workers[..width].iter_mut(), |worker| {
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= count {
+                    break;
+                }
+                let descriptor = block_jobs[idx];
                 let zigzag = &mut worker.zigzag[..descriptor.width * descriptor.height];
                 gather_samples(
                     &samples[descriptor.sample_start..],
@@ -516,27 +555,81 @@ impl EncodingBuffers {
                     descriptor.params,
                     zigzag,
                 );
-                worker.result = tier1::encode_raw(
+                match tier1::encode_raw(
                     &mut worker.tier1,
                     zigzag,
                     descriptor.width,
                     descriptor.height,
                     descriptor.params,
                     all_passes,
-                );
-            });
-            // Report the first failure and commit blocks in code-block order, independent of scheduling.
-            for (worker, slot) in workers[..active].iter_mut().zip(batch.iter_mut()) {
-                let (numbps, len) = core::mem::replace(&mut worker.result, Ok((0, 0)))?;
-                Self::append_encoded_block(
-                    block_data,
-                    block_passes,
-                    slot,
-                    numbps,
-                    worker.tier1.encoded_bytes(len),
-                    worker.tier1.encoded_passes(),
-                )?;
+                ) {
+                    Ok((numbps, len)) => {
+                        let bytes = worker.tier1.encoded_bytes(len);
+                        let passes = worker.tier1.encoded_passes();
+                        let data_start = worker.data.len();
+                        let pass_start = worker.passes.len();
+                        if (!bytes.is_empty() && worker.data.try_reserve(bytes.len()).is_err())
+                            || (!passes.is_empty() && worker.passes.try_reserve(passes.len()).is_err())
+                            || worker.blocks.try_reserve(1).is_err()
+                        {
+                            if worker.error.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                                worker.error = Some((idx, memory_error()));
+                            }
+                            continue;
+                        }
+                        worker.data.extend_from_slice(bytes);
+                        worker.passes.extend_from_slice(passes);
+                        worker.blocks.push(WorkerBlock {
+                            job_index: idx,
+                            numbps,
+                            data_start,
+                            data_len: bytes.len(),
+                            pass_start,
+                            pass_len: passes.len(),
+                        });
+                    }
+                    Err(err) => {
+                        if worker.error.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                            worker.error = Some((idx, err));
+                        }
+                    }
+                }
             }
+        });
+
+        // Deterministic error reporting: return the lowest-index block failure.
+        let mut first_error: Option<(usize, Error)> = None;
+        for worker in &mut workers[..width] {
+            if let Some((idx, err)) = worker.error.take()
+                && first_error.as_ref().is_none_or(|(prev, _)| idx < *prev)
+            {
+                first_error = Some((idx, err));
+            }
+        }
+        if let Some((_, err)) = first_error {
+            return Err(err);
+        }
+
+        // Commit into self.blocks / block_data / block_passes in exact 0..count order.
+        let mut loc = vec![(0u16, 0u32); count];
+        for (w_idx, worker) in workers[..width].iter().enumerate() {
+            for (b_idx, wb) in worker.blocks.iter().enumerate() {
+                loc[wb.job_index] = (w_idx as u16, b_idx as u32);
+            }
+        }
+        let block_data = &mut self.block_data;
+        let block_passes = &mut self.block_passes;
+        for (slot, &(w_idx, b_idx)) in self.blocks.iter_mut().zip(&loc) {
+            let worker = &workers[w_idx as usize];
+            let wb = worker.blocks[b_idx as usize];
+            Self::append_encoded_block(
+                block_data,
+                block_passes,
+                slot,
+                wb.numbps,
+                &worker.data[wb.data_start..wb.data_start + wb.data_len],
+                &worker.passes[wb.pass_start..wb.pass_start + wb.pass_len],
+            )?;
         }
         Ok(())
     }

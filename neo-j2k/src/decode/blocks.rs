@@ -219,6 +219,7 @@ struct Work<'a> {
     rows: Range<usize>,
     samples: &'a mut [i32],
     cost: u64,
+    known_zero: bool,
 }
 
 /// Decode independent row bands across all selected components in one pooled batch.
@@ -230,8 +231,9 @@ pub(super) fn parallel_decode_tile(
     data: &[u8],
 ) -> bool {
     let width = jobs.width();
-    // Wide pools need finer bands to balance differently coded components.
-    let bands_per_worker = if planes.len() > 1 && width > 4 { 4 } else { 2 };
+    // Use 4 bands per worker so differently coded components (e.g. sparse alpha vs dense RGB)
+    // load-balance cleanly across all threads.
+    let bands_per_worker = 4;
     let limit = (bands_per_worker * width).min(MAX_JOBS);
     if planes.is_empty() || planes.len() > limit {
         return false;
@@ -279,6 +281,7 @@ pub(super) fn parallel_decode_tile(
         let coding = Coding::new(plane);
         let view = plane.blocks;
         let resolutions = plane.res;
+        let known_zero = plane.known_zero && !plane.reversible && plane.samples.len() >= (1 << 18);
         let mut output = &mut *plane.samples;
         let mut origin = 0;
         let mut task = |end, cost| {
@@ -293,6 +296,7 @@ pub(super) fn parallel_decode_tile(
                 rows,
                 samples,
                 cost,
+                known_zero,
             })
         };
         let mut spent = 0_u64;
@@ -333,20 +337,34 @@ pub(super) fn parallel_decode_tile(
             resolutions,
             rows,
             samples,
+            known_zero,
             ..
         } = task;
         let mut diagnostics = Diagnostics::new(false);
         let origin = rows.start;
-        worker.result = Some(blocks::<true>(view, resolutions, rows).try_for_each(|block| {
-            coding.decode::<false>(
-                &block,
-                samples,
-                origin,
-                data,
-                &mut worker.component.tier1,
-                &mut diagnostics,
-            )
-        }));
+        worker.result = Some(if known_zero {
+            blocks::<true>(view, resolutions, rows).try_for_each(|block| {
+                coding.decode::<true>(
+                    &block,
+                    samples,
+                    origin,
+                    data,
+                    &mut worker.component.tier1,
+                    &mut diagnostics,
+                )
+            })
+        } else {
+            blocks::<true>(view, resolutions, rows).try_for_each(|block| {
+                coding.decode::<false>(
+                    &block,
+                    samples,
+                    origin,
+                    data,
+                    &mut worker.component.tier1,
+                    &mut diagnostics,
+                )
+            })
+        });
     });
     if workers[..count]
         .iter_mut()
