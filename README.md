@@ -233,6 +233,30 @@ CI (`.github/workflows/ci.yml`) runs formatting, Clippy, documentation, native-p
 the external C++ oracle. Differential tests use `NJ2K_ORACLE_DIR` or `NJ2K_CPP_SOURCE` as described
 above. See the [Rust port design](doc/rust.md) for implementation notes.
 
+## Standards conformity
+
+The native Rust `neo-j2k` crate conforms to **ISO/IEC 15444-1 / ITU-T Rec. T.800** (JPEG 2000 Part 1 core coding
+system) within its declared scope, qualified **directly in pure safe Rust** (`#![forbid(unsafe_code)]`, zero
+runtime dependencies, `NJ2K_ORACLE_NO_BUILD=1`) under the procedures and tolerances of **ISO/IEC 15444-4:2024 /
+ITU-T Rec. T.803 (02/2024)** (`neo-j2k/tests/conformance.rs`, [doc/compliance.md](doc/compliance.md)):
+
+| Area | Standard / Clause | Conformity status |
+|---|---|---|
+| **Part 1 Decoder — Class 0** | ISO/IEC 15444-1; T.803:2024 Tables A.1, C.4 & C.5 | **Conforming — Profile 0 & Profile 1** (`26 / 26` test points pass directly in Rust) |
+| **Part 1 Decoder — Class 1** | ISO/IEC 15444-1; T.803:2024 Tables A.1, C.6 & C.7 | **Conforming — Profile 0 & Profile 1** (`23 / 23` codestreams, 44 planes pass directly in Rust; `1T == 4T` `Executor` bit-exact) |
+| **JP2 File-Format Reader** | ISO/IEC 15444-1 Annex I; T.803:2024 Annex G | **Conforming within declared scope** (`9 / 9` `file1..file9.jp2` box/codestream checks; `Peak = 0, MSE = 0.0000` vs Table G.1 limits `Peak <= 4, MSE <= 1.0` on sRGB, 8/12-bit greyscale & `pclr`/`cmap` palette; `cdef` channel mapping; raw ICC/`sYCC` metadata surfaced via `Decoder::color_profile` to the host colour pipeline) |
+| **Part 1 Encoder (`encode`)** | ISO/IEC 15444-1; T.803:2024 Annex D | **Conforming within declared operating envelope** (single-tile RLCP, `64 × 64` code-blocks, 8-bit unsigned `1..=8` components up to `4,096 × 4,096`, reversible `5/3` & multi-layer irreversible `9/7`, RCT/ICT; `108 / 108` native Annex D matrix + OpenJPEG 2.5.4 byte-identity checks, `1T == 4T` byte-exact) |
+| **Parts 2, 9 & 15 (Extensions, JPIP, HTJ2K)** | ISO/IEC 15444-2 / -9 / -15 | Outside current scope (cleanly refused with `ErrorKind::Unsupported`) |
+
+- **Resource profiles**: Conformity is evaluated and claimed with `Limits::default()` (all resource caps `0` /
+  unlimited), satisfying all T.803 Table A.1 Class 0 and Class 1 guarantees (`>= 2,048 × 2,048`, `>= 4` output
+  components, `>= 255` quality layers, `>= 7` decomposition levels, `>= 12`-bit reversible precision, `>= 15` decoded
+  bit-planes). Opt-in host profiles (`Limits::SECOND_LIFE`, `Limits::OPENSIM`) are application security caps for
+  untrusted texture streaming and are kept separate from standards qualification.
+- **Full ICS & measured error tables**: See [doc/compliance.md](doc/compliance.md) for the Annex E/F Implementation
+  Compliance Statement, per-stream Class 0/1/Annex G Peak and MSE measurements, optional Class 1HF (`hifi_p1_02.j2k`)
+  hook, and standards-oriented departures from OpenJPEG ([doc/departures.md](doc/departures.md)).
+
 ## Correctness evidence
 
 ### Tests and the C++ oracle
