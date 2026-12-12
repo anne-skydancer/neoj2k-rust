@@ -740,13 +740,11 @@ impl Components<'_, '_> {
         // run each component's full inverse wavelet in parallel with zero inter-level barriers!
         if planes.len() >= jobs.width() && workers.len() >= planes.len() {
             let mut results = [const { Ok(()) }; crate::executor::MAX_JOBS];
-            let tasks = planes
-                .iter_mut()
-                .zip(&mut *workers)
-                .zip(&mut results)
-                .map(|(((plane, resolution), worker), result)| {
+            let tasks = planes.iter_mut().zip(&mut *workers).zip(&mut results).map(
+                |(((plane, resolution), worker), result)| {
                     (plane, *resolution as usize + 1, &mut worker.component.wavelet, result)
-                });
+                },
+            );
             jobs.run(tasks, |(plane, end, workspace, result)| {
                 *result = inverse_wavelet(plane, 0..end, workspace, None);
             });
@@ -764,8 +762,7 @@ impl Components<'_, '_> {
         }
         if parallel_t1_ok
             && planes.len() <= jobs.width()
-            && let Err(error) =
-                inverse_coarse_wavelets(&mut planes, &mut starts, jobs, workers, &mut serial.wavelet)
+            && let Err(error) = inverse_coarse_wavelets(&mut planes, &mut starts, jobs, workers, &mut serial.wavelet)
         {
             return Some(Err(error));
         }
@@ -993,7 +990,9 @@ impl TileOutput<'_> {
                     let area = u64::from(rect.width()) * u64::from(rect.height());
                     slot.is_some()
                         && (area >= TILE_SAMPLE_FLOOR
-                            || (area >= DENSE_TILE_SAMPLE_FLOOR && data.len() >= DENSE_TILE_BYTE_FLOOR))
+                            || (input.reduce == 0
+                                && area >= DENSE_TILE_SAMPLE_FLOOR
+                                && data.len() >= DENSE_TILE_BYTE_FLOOR))
                 })
             })
             .and_then(Jobs::new);
