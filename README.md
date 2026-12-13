@@ -286,8 +286,8 @@ this order:
    `cmake/` or the shim runs CMake again; it rebuilds what changed.
 
 **The twin pins a specific C++ revision.** This crate is version 0.1.3 and its oracle is the C++ neo-j2k
-0.1.3 API with the coordinated partial-input and sparse-decode fixes and the encode/decode hot-path and multi-threaded scaling optimizations of neo-j2k PRs #44 and #45, at commit
-`813408cc637225ae6e80b2c3d5a3ff0e0711c6cd`. CI checks out exactly that revision, so a later
+0.1.3 API with the coordinated partial-input and sparse-decode fixes and the encode/decode hot-path and multi-threaded scaling optimizations of neo-j2k PRs #44–#48 (including T.803:2024 conformance and PGX CRLF parity), at commit
+`672ef09d428fb92b1a3d4cf8a466edbf9d15622c`. CI checks out exactly that revision, so a later
 C++ `main` cannot silently change the oracle. The `cpp_release` test checks the library version;
 the size-table test checks the shared arena layouts. A local C++ checkout with the same version
 can still differ from the pinned source, so reproducible comparisons must use the exact commit.
@@ -307,7 +307,7 @@ cargo fmt --all --check
 | Variable | Use |
 |---|---|
 | `NJ2K_ORACLE_DIR` | a CMake build folder holding the oracle libraries (above) |
-| `NJ2K_CPP_SOURCE` | a checkout of the external C++ neo-j2k repository at the coordinated **0.1.3 API revision** (commit `813408cc637225ae6e80b2c3d5a3ff0e0711c6cd`), used when `NJ2K_ORACLE_DIR` is not set |
+| `NJ2K_CPP_SOURCE` | a checkout of the external C++ neo-j2k repository at the coordinated **0.1.3 API revision** (commit `672ef09d428fb92b1a3d4cf8a466edbf9d15622c`), used when `NJ2K_ORACLE_DIR` is not set |
 | `NJ2K_ORACLE_PRESET` | the CMake preset `build.rs` uses when it builds the oracle itself |
 | `NJ2K_ORACLE_CONFIG` | the configuration of the oracle's build (default `RelWithDebInfo`) |
 | `NJ2K_ORACLE_NO_BUILD` | `1`: no C++ build and no link, for commands that compile without linking (`cargo clippy`, `cargo doc`, `cargo metadata`); a test build then fails to link |
