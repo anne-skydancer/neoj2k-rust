@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anne-skydancer/neo-j2k
-          ref: 813408cc637225ae6e80b2c3d5a3ff0e0711c6cd # neo-j2k main (PR #45: 4T encode scaling, AVX2 forward 9/7 & MCT, openjp2 shared pool)
+          ref: 672ef09d428fb92b1a3d4cf8a466edbf9d15622c # neo-j2k main (PRs #45-#48: 4T scaling, T.803:2024 conformance & PGX CRLF parity)
           persist-credentials: false
           path: cpp
       - name: C++ toolchain (GCC 16)
