@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
 set -eu
 sdk=/build/sysroots/devuan-excalibur/amd64
 test -r "$sdk/usr/include/stdio.h"
@@ -15,10 +16,18 @@ rustup run "$channel" rustc --version || { echo "Provision Rust $channel and $ta
 rustup run "$channel" cargo build --frozen --release -p neo-j2k --lib --target "$target"
 rlib="target/$target/release/libneo_j2k.rlib"
 test -s "$rlib"
+rustup run "$channel" cargo package -p neo-j2k --locked --offline
 cat > smoke.rs <<'RS'
 fn main() {
     let mut dec = neo_j2k::Decoder::new(neo_j2k::DecoderConfig::default());
     assert!(dec.read_header(&[]).is_err());
+    let mut dec = neo_j2k::Decoder::new(neo_j2k::DecoderConfig::default());
+    let data = include_bytes!("corpus/generated/size_1x1_rgb.j2k");
+    let image = dec.decode(data, neo_j2k::DecodeParams::default()).expect("RGB decode");
+    assert!(!image.truncated);
+    assert_eq!(image.components.len(), 3);
+    assert!(image.components.iter().all(|plane| plane.samples().len() == 1));
+    println!("smoke: PASS");
 }
 RS
 rustup run "$channel" rustc --edition=2024 --target "$target" --extern "neo_j2k=$rlib" -Clinker=clang $CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS smoke.rs -o smoke
@@ -45,4 +54,4 @@ for p in sys.argv[1:]:
     if versions['GLIBC']>(2,39):sys.exit('Linux LTS direct glibc requirement exceeds 2.39: '+p)
     print('PASS: Linux LTS direct symbol limits',p)
 ENDPY
-echo 'PASS: cross-build and link only. Runtime and release packaging pending.'
+python3 -I ci/woody/bundle.py linux
